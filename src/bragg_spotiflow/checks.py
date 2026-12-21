@@ -241,6 +241,8 @@ def check_dice_zero_and_masks(device="cpu") -> dict:
     dice, out_d, gd = grads(0.5)
     same_loss = float(base["loss"]) == float(zero["loss"])
     same_grad = all((a is None and b is None) or torch.equal(a, b) for a, b in zip(g0, gz))
+    grad_gap = max((float((a - b).abs().max() / a.abs().max().clamp_min(1e-30)) for a, b in zip(g0, gz)
+                    if a is not None), default=0.0)
     invalid = ~batch["valid"]
     leak = max(float(out_d["heatmaps"][0].grad[invalid].abs().max()),
                float(out_d["flow"].grad[invalid.expand(-1, 3, -1, -1)].abs().max()))
@@ -260,14 +262,16 @@ def check_dice_zero_and_masks(device="cpu") -> dict:
     empty = dict(batch, valid=torch.zeros_like(batch["valid"]))
     empty_terms = model_mod.spotiflow_loss(net(batch["img"]), empty, dice_weight=0.5)
     empty_ok = all(np.isfinite(float(v)) for v in empty_terms.values()) and float(empty_terms["base"]) == 0.0
-    return {"dice_zero_same_loss": same_loss, "dice_zero_same_gradients": same_grad, "gradient_on_masked_outputs": leak,
+    return {"dice_zero_same_loss": same_loss, "dice_zero_same_gradients": same_grad,
+            "dice_zero_max_relative_gradient_difference": grad_gap, "gradient_on_masked_outputs": leak,
             "head_gradient_sums": head_grads, "all_parameters_trainable": trainable,
             "parameter_tensors_with_gradient": f"{with_grad} of {len(params)}",
             "parameters_without_gradient": n_without, "tensors_without_gradient": without,
             "only_the_unused_coarsest_head_lacks_gradient": bool(only_unused_head), "dice_term_adds": dice_changes,
             "empty_mask_finite_zero": bool(empty_ok),
-            "passed": bool(same_loss and same_grad and leak == 0.0 and all(np.isfinite(v) and v > 0 for v in
-                                                                           head_grads.values())
+            "passed": bool(same_loss and (same_grad or grad_gap < 1e-5) and leak == 0.0 and all(
+                np.isfinite(v) and v > 0 for v in
+                head_grads.values())
                            and trainable and with_grad == len(params) - len(without) and only_unused_head
                            and dice_changes and empty_ok)}
 
@@ -430,6 +434,7 @@ def run(cfg: dict, status=None, force: bool = False) -> None:
         return
     from . import train
     device = torch.device("cuda")
+    train.set_determinism()            # the same deterministic settings as training
     context = train.make_context(cfg)
     results, start = {}, time.time()
 

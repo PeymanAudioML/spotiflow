@@ -115,6 +115,11 @@ def main() -> int:
                 stage_function(name)(cfg, status, force=args.force and args.mode != "all")
                 core.log(f"stage {name}: finished in {core.elapsed(start)}")
             status.set(state="complete" if args.mode == "all" else "idle", stage=None, question=None)
+            if args.mode == "all":
+                # Done (run prompt, section 7): the service must not start again at the next boot.
+                import subprocess
+                subprocess.run(["sudo", "-n", "systemctl", "disable", "spotiflow-bragg"], capture_output=True)
+                core.log("all stages complete; service disabled")
             return 0
         except core.StopAndAsk as stop:
             core.log(f"STOP AND ASK: {stop}")
