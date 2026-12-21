@@ -81,11 +81,12 @@ def noisy_inputs(cfg: dict, manifest: pd.DataFrame, frames: np.ndarray) -> np.nd
     like the clean inputs; rebuildable.
     """
     e = cfg["evaluate"]
-    path = cfg["machine"]["scratch"] / f"noise_inputs_seed{e['noise_seed']}.npy"
+    import hashlib
+    key = hashlib.sha256(np.asarray(frames, np.int64).tobytes() + repr((e["noise_seed"], e["noise_dose"], cfg["data"][
+        "log_window"])).encode()).hexdigest()[:16]
+    path = cfg["machine"]["scratch"] / f"noise_inputs_{key}.npy"          # keyed by frames, seed, dose and window
     if path.exists():
-        stored = np.load(path, mmap_mode="r")
-        if len(stored) == len(frames):
-            return stored
+        return np.load(path, mmap_mode="r")
     w = cfg["data"]["log_window"]
     out = np.zeros((len(frames), 256, 256), np.float16)
     rows = manifest.set_index("frame").loc[frames]
@@ -508,13 +509,8 @@ def common_localization(cfg: dict, which: str, pairs: list[tuple[str, str]], see
 
 
 def example_frames(context: dict) -> np.ndarray:
-    """Six test frames chosen before any result is seen: per angle, the first test group (sorted) at 100 and 300 A."""
-    m = context["manifest"]
-    test = m[(m["split"] == "test") & m["eligible"]]
-    first_group = sorted(test["group"].unique())[0]
-    rows = test[(test["group"] == first_group) & test["thickness_A"].isin([100, 300])]
-    rows = rows.sort_values(["crystal", "alpha_mrad", "thickness_A"]).groupby(["alpha_mrad", "thickness_A"]).head(1)
-    return rows.sort_values(["alpha_mrad", "thickness_A"])["frame"].to_numpy()
+    """Six test frames chosen before any result is seen (:func:`data.example_frames`)."""
+    return data.example_frames(context["manifest"])
 
 
 def run_test(cfg: dict, status=None, force: bool = False) -> None:

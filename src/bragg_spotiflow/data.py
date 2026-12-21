@@ -75,3 +75,13 @@ def geometry_tensor(cfg: dict, alphas, device) -> torch.Tensor:
 def load_references(cfg: dict):
     """A7 centres for scoring (never given to the model)."""
     return labels.load(cfg)[0]
+
+
+def example_frames(manifest) -> np.ndarray:
+    """Six test frames for the example figures, fixed by rule before any result exists: per convergence angle, the
+    frames at 100 and 300 A of the first test crystal group (groups sorted by name)."""
+    test = manifest[(manifest["split"] == "test") & manifest["eligible"]]
+    first_group = sorted(test["group"].unique())[0]
+    rows = test[(test["group"] == first_group) & test["thickness_A"].isin([100, 300])]
+    rows = rows.sort_values(["crystal", "alpha_mrad", "thickness_A"]).groupby(["alpha_mrad", "thickness_A"]).head(1)
+    return rows.sort_values(["alpha_mrad", "thickness_A"])["frame"].to_numpy()

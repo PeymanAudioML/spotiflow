@@ -326,7 +326,8 @@ def make_context(cfg: dict) -> dict:
     frames = {name: data.frames_of(manifest, name) for name in ("train", "val", "test")}
     if cfg.get("smoke"):
         # Smoke test: two training crystals, every 30th validation and test frame (all groups, all angles).
-        frames = {"train": frames["train"][:160], "val": frames["val"][::30], "test": frames["test"][::30]}
+        frames = {"train": frames["train"][:160], "val": frames["val"][::30],
+                  "test": np.union1d(frames["test"][::30], data.example_frames(manifest))}
     return {"manifest": manifest, "dataset": data.FrameDataset(cfg, manifest),
             "centres": data.load_references(cfg), "train_frames": frames["train"],
             "val_frames": frames["val"], "test_frames": frames["test"],
