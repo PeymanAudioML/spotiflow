@@ -1,0 +1,28 @@
+# Install: sudo cp launch/spotiflow-bragg.service /etc/systemd/system/ && sudo systemctl daemon-reload
+#          sudo systemctl enable --now spotiflow-bragg
+# Exit codes of run.py: 0 complete; 3 stopped to ask Peyman (see STATUS.md); 75 another run holds the lock.
+# Codes 3 and 75 do not trigger a restart; any other failure (crash, watchdog exit 42, kill) restarts after 60 s.
+[Unit]
+Description=Spotiflow Bragg-detection study (run.py all)
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/data /opt/dlami/nvme
+StartLimitIntervalSec=6h
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/mnt/data/spotiflow_bragg
+ExecStart=/mnt/data/spotiflow_bragg/launch/service.sh
+Restart=on-failure
+RestartSec=60
+SuccessExitStatus=3 75
+RestartPreventExitStatus=3 75
+Nice=5
+KillSignal=SIGINT
+TimeoutStopSec=120
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
