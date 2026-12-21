@@ -14,7 +14,7 @@ def _load(cfg: dict, *parts) -> dict:
     return core.read_json(cfg["machine"]["runs"].joinpath(*parts))
 
 
-def render(cfg: dict, audit, split, labels, cache, tests, bench, reasons) -> str:
+def render(cfg: dict, audit, split, labels, cache, tests, bench, budget, reasons) -> str:
     t = tests["results"]
     lines = ["# Pre-training review", "", f"Written {core.utc_now()} by `run.py gate` (commit {core.git_commit()[:12]}).", ""]
     if reasons:
@@ -72,7 +72,14 @@ def render(cfg: dict, audit, split, labels, cache, tests, bench, reasons) -> str
               f"difference {p.get('max_abs_position_diff_px')} px. By angle: {json.dumps(p.get('by_angle'))}.",
               f"- Legacy fixtures P46204 and P37236: **{fx['status']}**" + (f" ({fx.get('reason')})."
                                                                            if fx["status"] != "run" else
-                                                                           f": {json.dumps(fx['fixtures'])}."), ""]
+                                                                           f": {json.dumps(fx['fixtures'])}."),
+              "- Crystals with few centres (median below 50 per frame; A7 unchanged, kept in training): "
+              + ("; ".join(f"`{c[:8]}` median {v['median']:.0f}, {v['empty_frames']:.0f} empty frames, "
+                           f"{v['ignored_median']:.0f} ignore pixels per frame"
+                           for c, v in labels["crystals_with_few_centres"]["crystals"].items()) or "none") + ". "
+              "For `151e7407` dataPots holds a very dense, weak lattice, so almost every candidate fails z >= 7 while "
+              "dataMeas shows clear disks: `review/anomalous_crystal_151e7407.png`. It is 75 of the training frames "
+              "(0.28%). Excluding it is Peyman's call; nothing was excluded.", ""]
     v = cache["verify"]
     lines += ["## 4. Target cache", "",
               f"- {cache['shards']} shards, {cache['bytes'] / 1e9:.1f} GB float16 on instance storage (rebuildable).",
@@ -96,26 +103,33 @@ def render(cfg: dict, audit, split, labels, cache, tests, bench, reasons) -> str
         numbers = ", ".join(f"{k} = {result[k]:.3g}" if isinstance(result[k], float) else f"{k} = {result[k]}"
                             for k in keys.get(name, ()) if k in result)
         lines.append(f"| {name} | {result['passed']} | {numbers} |")
-    lines += ["", f"- Precision for every fit: **{tests['precision']}** (tolerance {json.dumps(t['precision_float16_vs_float32']['tolerance'])}).",
-              "- The network's coarsest heatmap head (1,770,496 of 11,826,115 parameters) is outside the package's "
+    lines += ["", "- The network's coarsest heatmap head (1,770,496 of 11,826,115 parameters) is outside the package's "
               "loss and stays at its initial values, as in the package.", ""]
-    b = bench
+    b, chosen = bench, budget["precision"]
+    pr = t["precision_float16_vs_float32"]
     lines += ["## 6. Measured cost and frozen budget", "",
-              f"- Budget: batch {b['budget']['batch']}" + (" (2 x 8 accumulated)" if b["budget"]["accumulate"] == 2
-                                                         else "") + f", {b['budget']['epochs']} epochs, "
-              f"{b['updates_per_epoch']} updates per epoch, {b['updates_per_fit']:,} updates per fit, "
-              f"{b['budget']['precision']}.",
-              "- Seconds per update (real data loading, masked loss, checkpoints): " + ", ".join(
-                  f"{k} {r['s_per_update']:.3f}" for k, r in b["runs"].items()) + " (C1 = Spotiflow loss, C2 = with "
-              "Soft Dice).",
-              f"- GPU memory: peak allocated {max(r['peak_allocated_GB'] for r in b['runs'].values()):.1f} GB, "
-              f"reserved {max(r['peak_reserved_GB'] for r in b['runs'].values()):.1f} GB of 15 GB.",
+              f"- Budget: batch {budget['batch']}" + (" (2 x 8 accumulated)" if budget["accumulate"] == 2 else "")
+              + f", {budget['epochs']} epochs, {b['updates_per_epoch']} updates per epoch, "
+              f"{b['updates_per_fit']:,} updates per fit, precision **{chosen}** ({budget['precision_source']}).",
+              f"- float16 against float32 on a real batch: loss components differ by at most "
+              f"{pr['worst_relative_component_difference']:.1e} (tolerance "
+              f"{pr['tolerance']['loss_component_relative']:.0e}); gradient cosine "
+              + ", ".join(f"{c} {v['gradient_cosine']:.4f}" for c, v in pr["by_configuration"].items())
+              + f" (my added criterion: at least {pr['tolerance']['gradient_cosine_min']}).", "",
+              "| Precision | s per update, Spotiflow loss | s per update, with Soft Dice | Hours per fit | "
+              f"Total for {b['fits']} fits | Peak GPU memory allocated / reserved |", "| --- | --- | --- | --- | --- | --- |"]
+    for precision, e in b["estimates"].items():
+        lines.append(f"| {precision}{' (in force)' if precision == chosen else ''} | "
+                     f"{b['runs'][f'C1/{precision}']['s_per_update']:.3f} | "
+                     f"{b['runs'][f'C2/{precision}']['s_per_update']:.3f} | "
+                     f"{e['hours_per_fit']['C1']:.1f} to {e['hours_per_fit']['C2']:.1f} | "
+                     f"{e['total_gpu_hours']:.0f} h = **{e['total_days']:.1f} days** | "
+                     f"{e['peak_allocated_GB']:.1f} / {e['peak_reserved_GB']:.1f} GB |")
+    lines += ["", "- Seconds per update include real data loading (3 workers), the masked loss and checkpoints.",
               f"- One validation pass ({b['validation_frames']} frames, decode and IR-AP): "
               f"{b['validation']['seconds']:.0f} s, {b['validation']['candidates_per_frame']:.0f} candidates per "
               f"frame; {b['validation']['validations_per_fit']} per fit.",
-              "- Hours per fit: " + ", ".join(f"{k} {h:.1f}" for k, h in b["hours_per_fit"].items()) + ".",
-              f"- **Total for {b['fits']} fits: {b['total_gpu_hours']:.0f} GPU-hours = {b['total_days']:.1f} days** "
-              f"(limit for an automatic start: {cfg['gate']['max_days']} days).",
+              f"- Limit for an automatic start: {cfg['gate']['max_days']} days.",
               f"- Disk: resume checkpoints {b['disk_GB']['resume_checkpoints_all_fits']:.1f} GB, best checkpoints "
               f"{b['disk_GB']['best_checkpoints_all_fits']:.1f} GB on /mnt/data.", "",
               "## 7. Files", "",
@@ -148,17 +162,39 @@ def run(cfg: dict, status=None, force: bool = False) -> None:
             "change to the plan's definition, or say which fingerprint to use.")
     if labels["fixtures_check"]["status"] != "run":
         pass   # the plan allows "not run" for the fixtures; reported above, not a reason to stop
-    if bench["total_days"] > float(cfg["gate"]["max_days"]):
-        reasons.append(f"The estimated time for the {bench['fits']} fits is {bench['total_days']:.1f} days, above "
+    # Precision: Peyman's explicit choice in the configuration, else the result of the predeclared check.
+    choice = str(cfg["train"].get("precision", "auto"))
+    check = tests["results"]["precision_float16_vs_float32"]
+    precision = choice if choice in ("float16", "float32") else tests["precision"]
+    budget = {"batch": bench["batch"], "epochs": bench["epochs"], "accumulate": bench["accumulate"],
+              "precision": precision}
+    source = "set in configs/study.yaml" if choice != "auto" else "from the float16 check"
+    est = bench["estimates"]
+    components_ok = check["worst_relative_component_difference"] <= check["tolerance"]["loss_component_relative"]
+    if choice == "auto" and components_ok and not check["float16_agrees"]:
+        reasons.append(
+            "Precision. float16 and float32 give the same loss components (worst relative difference "
+            f"{check['worst_relative_component_difference']:.1e}, tolerance 1e-3), which is the plan's criterion. The "
+            f"gradient direction agrees less for the random start at initialization (cosine "
+            f"{check['worst_gradient_cosine']:.4f}; pretrained starts at least 0.999), below the 0.999 I had added "
+            f"as a second criterion. float16: {est['float16']['total_days']:.1f} days for the fits; float32: "
+            f"{est['float32']['total_days']:.1f} days. Choose one (set `train.precision` in configs/study.yaml); "
+            "until then float32 is in force.")
+    days = est[precision]["total_days"]
+    if days > float(cfg["gate"]["max_days"]):
+        reasons.append(f"The estimated time for the {bench['fits']} fits in {precision} is {days:.1f} days, above "
                        f"the limit of {cfg['gate']['max_days']} days. Approve it, or choose fewer epochs for every "
                        "arm or fewer fits.")
     approved = runs / "review" / "APPROVED"
-    core.write_text(runs / "review" / "PRE_TRAINING.md", render(cfg, audit, split, labels, cache, tests, bench, reasons))
-    inputs = {"split": split["split_sha256"], "budget": bench["budget"], "reasons": reasons}
+    core.write_text(runs / "review" / "PRE_TRAINING.md",
+                    render(cfg, audit, split, labels, cache, tests, bench, dict(budget, precision_source=source),
+                           reasons))
+    inputs = {"split": split["split_sha256"], "budget": budget, "reasons": reasons}
     if reasons and not approved.exists():
         raise core.StopAndAsk("Review gate before training: " + " | ".join(reasons) + " | Read "
                               f"{runs / 'review' / 'PRE_TRAINING.md'}; approve with `touch {approved}` and "
                               "`sudo systemctl start spotiflow-bragg`.")
+    core.write_json(runs / "benchmark" / "budget.json", budget)
     core.write_marker(cfg, "gate", inputs=inputs, settings=cfg["gate"], outputs=[runs / "review" / "PRE_TRAINING.md"],
                       extra={"automatic": not reasons, "approved_file": approved.exists(),
                              "approved_note": approved.read_text()[:500] if approved.exists() else None})

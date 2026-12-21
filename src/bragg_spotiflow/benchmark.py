@@ -2,9 +2,9 @@
 
 It runs the real training code (:func:`train.run_fit`: data loading with workers, masked loss, checkpointing) for a
 few hundred updates of the random arm with and without Soft Dice, and one full validation pass, and measures seconds
-per update, GPU memory, checkpoint size and validation time. Training-only: no model is kept and nothing is scored
-on test. The predeclared budget (batch 16, 50 epochs) is then written to ``budget.json`` with the precision chosen by
-the float16 check; cutting it is Peyman's decision (the gate stops if the estimate exceeds its limit).
+per update, GPU memory, checkpoint size and validation time, in float16 mixed precision and in float32. Training-only:
+no model is kept and nothing is scored on test. The gate then freezes the predeclared budget (batch 16, 50 epochs)
+with the chosen precision in ``budget.json``; cutting the budget is Peyman's decision.
 """
 
 import shutil
@@ -44,34 +44,42 @@ def _measure(cfg: dict, context: dict, config_id: str, budget: dict, folder) -> 
 def run(cfg: dict, status=None, force: bool = False) -> None:
     m, t = cfg["machine"], cfg["train"]
     out_dir = m["runs"] / "benchmark"
-    tests = core.read_json(m["runs"] / "tests" / "tests.json")
-    inputs = {"tests_precision": tests["precision"],
-              "split": core.read_json(m["runs"] / "split" / "split.json")["split_sha256"]}
-    settings = {"train": t, "loss": cfg["loss"], "fits": cfg["fits"], "updates": UPDATES}
+    inputs = {"split": core.read_json(m["runs"] / "split" / "split.json")["split_sha256"]}
+    settings = {"train": {k: v for k, v in t.items() if k != "precision"}, "loss": cfg["loss"], "fits": cfg["fits"],
+                "updates": UPDATES}
     if not force and core.marker_valid(cfg, "benchmark", inputs=inputs, settings=settings):
         core.log("benchmark: marker valid, skipped")
         return
     context = train.make_context(cfg)
     device = torch.device("cuda")
-    budget = {"batch": int(t["batch"]), "epochs": int(t["epochs"]), "accumulate": 1, "precision": tests["precision"]}
     tmp = out_dir / "tmp"
-    runs = {}
-    for config_id in ("C1", "C2"):
-        if status:
-            status.set(progress=f"benchmark: {config_id}, {UPDATES} updates")
-        runs[config_id] = _measure(cfg, context, config_id, budget, tmp / config_id)
-        if runs[config_id]["out_of_memory"] and budget["accumulate"] == 1:
-            core.log("benchmark: batch 16 does not fit; falling back to 2 x 8 with gradient accumulation")
-            budget["accumulate"] = 2
-            runs[config_id] = _measure(cfg, context, config_id, budget, tmp / config_id)
-        if runs[config_id]["out_of_memory"]:
+    accumulate, runs = 1, {}
+    while True:
+        runs, oom = {}, False
+        for precision in ("float16", "float32"):
+            for config_id in ("C1", "C2"):
+                if status:
+                    status.set(progress=f"benchmark: {config_id} in {precision}, {UPDATES} updates")
+                budget = {"batch": int(t["batch"]), "epochs": int(t["epochs"]), "accumulate": accumulate,
+                          "precision": precision}
+                result = _measure(cfg, context, config_id, budget, tmp / f"{config_id}_{precision}")
+                oom |= result["out_of_memory"]
+                if oom:
+                    break
+                runs[f"{config_id}/{precision}"] = result
+                core.log(f"benchmark: {config_id} {precision}: {result['s_per_update']:.4f} s per update, peak "
+                         f"{result['peak_allocated_GB']:.2f} GB allocated")
+            if oom:
+                break
+        if not oom:
+            break
+        if accumulate == 2:
             raise core.StopAndAsk("Out of GPU memory even with 2 x 8 gradient accumulation.")
-        core.log(f"benchmark: {config_id}: {runs[config_id]['s_per_update']:.4f} s per update, peak "
-                 f"{runs[config_id]['peak_allocated_GB']:.2f} GB allocated")
-    # One full validation pass with the benchmark model (decode and IR-AP on the CPU side included).
+        core.log("benchmark: batch 16 does not fit; falling back to 2 x 8 with gradient accumulation")
+        accumulate = 2
+    # One full validation pass with a benchmark model (decode and IR-AP on the CPU side included).
     net = model_mod.build_model("C1", 0).to(device)
-    checkpoint = train.load_checkpoint(tmp / "C1")
-    net.load_state_dict(checkpoint["model"])
+    net.load_state_dict(train.load_checkpoint(tmp / "C1_float32")["model"])
     loss_kwargs = {"pos_weight": float(cfg["loss"]["pos_weight"]),
                    "positive_threshold": float(cfg["loss"]["positive_threshold"]), "dice_weight": 0.0,
                    "dice_eps": float(cfg["loss"]["dice_eps"])}
@@ -79,29 +87,35 @@ def run(cfg: dict, status=None, force: bool = False) -> None:
                          context["n_groups"], context["centres"], device, loss_kwargs, None)
     shutil.rmtree(tmp, ignore_errors=True)
 
-    per_epoch = int(np.ceil(len(context["train_frames"]) / budget["batch"]))
-    updates = per_epoch * budget["epochs"]
-    n_val = budget["epochs"] // int(t["validate_every"])
+    per_epoch = int(np.ceil(len(context["train_frames"]) / int(t["batch"])))
+    updates = per_epoch * int(t["epochs"])
+    n_val = int(t["epochs"]) // int(t["validate_every"])
     fits = [(str(c), int(s)) for c, s in cfg["fits"]]
-    seconds = sum(updates * runs["C2" if c.endswith("2") else "C1"]["s_per_update"] + n_val * val["seconds"]
-                  for c, _ in fits)
-    best_mb = 47.5
+    estimates = {}
+    for precision in ("float16", "float32"):
+        per_fit = {c: (updates * runs[f"{c}/{precision}"]["s_per_update"] + n_val * val["seconds"]) / 3600
+                   for c in ("C1", "C2")}
+        hours = sum(per_fit["C2" if c.endswith("2") else "C1"] for c, _ in fits)
+        estimates[precision] = {"hours_per_fit": per_fit, "total_gpu_hours": hours, "total_days": hours / 24,
+                                "peak_allocated_GB": max(runs[f"{c}/{precision}"]["peak_allocated_GB"]
+                                                         for c in ("C1", "C2")),
+                                "peak_reserved_GB": max(runs[f"{c}/{precision}"]["peak_reserved_GB"]
+                                                        for c in ("C1", "C2"))}
     summary = {
-        "budget": budget, "updates_per_epoch": per_epoch, "updates_per_fit": updates,
+        "batch": int(t["batch"]), "epochs": int(t["epochs"]), "accumulate": accumulate,
+        "updates_per_epoch": per_epoch, "updates_per_fit": updates,
         "training_frames": int(len(context["train_frames"])), "validation_frames": int(len(context["val_frames"])),
         "runs": runs, "validation": {"seconds": val["seconds"], "candidates_per_frame": val["candidates_per_frame"],
                                      "validations_per_fit": n_val, "irap_after_benchmark_updates": val["irap"]},
-        "hours_per_fit": {k: (updates * runs[k]["s_per_update"] + n_val * val["seconds"]) / 3600 for k in runs},
-        "fits": len(fits), "total_gpu_hours": seconds / 3600, "total_days": seconds / 86400,
-        "disk_GB": {"resume_checkpoints_all_fits": 2 * len(fits) * runs["C1"]["resume_checkpoint_MB"] / 1e3,
-                    "best_checkpoints_all_fits": len(fits) * best_mb / 1e3},
+        "estimates": estimates, "fits": len(fits),
+        "disk_GB": {"resume_checkpoints_all_fits": 2 * len(fits) * runs["C1/float32"]["resume_checkpoint_MB"] / 1e3,
+                    "best_checkpoints_all_fits": len(fits) * 47.5 / 1e3},
         "gpu": core.gpu_info(), "note": "seconds per update are medians over 200-update windows after the first; "
-        "the random arm stands for all five starting points (same architecture and data path)",
+        "the random arm stands for all five starting points (same architecture and data path); C1 = Spotiflow loss, "
+        "C2 = with Soft Dice",
     }
     core.write_json(out_dir / "benchmark.json", summary)
-    core.write_json(out_dir / "budget.json", budget)
-    core.log(f"benchmark: {summary['total_days']:.2f} days for {len(fits)} fits ({updates} updates each); budget "
-             f"frozen: {budget}")
-    core.write_marker(cfg, "benchmark", inputs=inputs, settings=settings,
-                      outputs=[out_dir / "benchmark.json", out_dir / "budget.json"],
-                      extra={"total_days": summary["total_days"], "budget": budget})
+    core.log("benchmark: total for {} fits: {}".format(len(fits), ", ".join(
+        f"{p} {e['total_days']:.2f} days" for p, e in estimates.items())))
+    core.write_marker(cfg, "benchmark", inputs=inputs, settings=settings, outputs=[out_dir / "benchmark.json"],
+                      extra={"total_days": {p: e["total_days"] for p, e in estimates.items()}})

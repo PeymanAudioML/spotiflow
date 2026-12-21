@@ -35,6 +35,8 @@ train:
   weight_decay: 0.01
   batch: 16
   epochs: 50
+  # auto = the result of the float16-against-float32 check (tests.json); float16 or float32 = Peyman's explicit choice.
+  precision: auto
   lr_min: 1.0e-6
   validate_every: 5
   checkpoint_minutes: 15
