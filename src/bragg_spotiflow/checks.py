@@ -332,7 +332,7 @@ def check_precision(cfg: dict, context: dict, device) -> dict:
             terms = model_mod.spotiflow_loss(out, batch, dice_weight=float(cfg["loss"]["dice_weight"]))
             terms["loss"].backward()
             result[name] = ({k: float(v) for k, v in terms.items()},
-                            torch.cat([p.grad.flatten() for p in net.parameters()]).double())
+                            torch.cat([p.grad.flatten() for p in net.parameters() if p.grad is not None]).double())
         rel = {k: abs(result["float16"][0][k] - v) / max(abs(v), 1e-12) for k, v in result["float32"][0].items()}
         cos = float(torch.nn.functional.cosine_similarity(result["float16"][1], result["float32"][1], dim=0))
         rows[config_id] = {"float32": result["float32"][0], "float16": result["float16"][0], "relative": rel,
