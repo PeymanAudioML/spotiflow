@@ -1,0 +1,17 @@
+# Machine profile: Peyman's AWS EC2 g4dn.xlarge (one Tesla T4, 4 vCPUs, 16 GB RAM). No science settings here.
+data_root: /opt/dlami/nvme/unrotated_h5_all
+scratch: /opt/dlami/nvme/spotiflow_scratch        # rebuildable caches; erased by an instance stop
+runs: /mnt/data/spotiflow_runs                    # persistent: markers, checkpoints, tables, logs
+provenance: /mnt/data/datasets/provenance
+a7_fixtures: /mnt/data/datasets/a7_fixtures
+python: /home/ubuntu/micromamba/envs/spotiflow/bin/python
+python_a7: /mnt/data/envs/py4dstem/bin/python     # py4DSTEM 0.14.18 with numpy 1.26 (A7 labels only)
+a7_repo: /mnt/data/DINOexploraNewDataset          # read-only; a7.py is read from origin/main with `git show`
+a7_ref: origin/main
+a7_last_change: 28ccdd4
+prior_labels: /mnt/data/dino_feature_clustering/outputs/labels.npz
+catalog_table: /mnt/data/dino_feature_clustering/metadata/catalog_structures.md
+workers: 3
+cpu_procs: 4
+gpu_name: Tesla T4
+min_free_gb: {/mnt/data: 10, /opt/dlami/nvme: 10, /: 2}
