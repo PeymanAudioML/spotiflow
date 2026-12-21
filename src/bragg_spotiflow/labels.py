@@ -83,7 +83,8 @@ def compare_with_prior(cfg: dict, manifest: pd.DataFrame, centres: dict) -> dict
     path = cfg["machine"]["prior_labels"]
     if not path.exists():
         return {"status": "not run", "reason": f"{path} is missing"}
-    old = np.load(path)
+    with np.load(path) as archive:           # read every array once (an NpzFile decompresses on each access)
+        old = {name: archive[name] for name in archive.files}
     old_files = [str(f) for f in old["files"]]
     old_start = np.r_[0, np.cumsum(np.bincount(old["peak_frame"], minlength=len(old["frame_file"])))]
     key = {(rel, int(d)): int(f) for rel, d, f in zip(manifest["relpath"], manifest["depth_index"], manifest["frame"])}
