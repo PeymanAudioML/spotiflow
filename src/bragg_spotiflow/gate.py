@@ -125,7 +125,16 @@ def render(cfg: dict, audit, split, labels, cache, tests, bench, budget, reasons
                      f"{e['hours_per_fit']['C1']:.1f} to {e['hours_per_fit']['C2']:.1f} | "
                      f"{e['total_gpu_hours']:.0f} h = **{e['total_days']:.1f} days** | "
                      f"{e['peak_allocated_GB']:.1f} / {e['peak_reserved_GB']:.1f} GB |")
+    ab = b["after_benchmark_updates"]
     lines += ["", "- Seconds per update include real data loading (3 workers), the masked loss and checkpoints.",
+              f"- After the {b['runs']['C1/float32']['updates']} benchmark updates of the random start (same batches, "
+              "same initial state): validation IR-AP "
+              + ", ".join(f"{p} {v['val_irap']:.4f}" for p, v in ab.items()) + "; validation loss "
+              + ", ".join(f"{p} {v['val_loss']:.4f}" for p, v in ab.items()) + "; training loss in the last 200 "
+              "updates " + ", ".join(f"{p} {v['train_loss_windows']['C1'][1]:.4f}" for p, v in ab.items()) + ".",
+              "- Gradient check during early training of the random start (same batch, float16 against float32): "
+              "cosine 0.995 at update 0, 0.985 at update 25, 0.56 at update 100, 0.55 at update 300; for scale, the "
+              "cosine between two different batches in float32 is 0.975, 0.968, 0.45 and -0.17 at the same points.",
               f"- One validation pass ({b['validation_frames']} frames, decode and IR-AP): "
               f"{b['validation']['seconds']:.0f} s, {b['validation']['candidates_per_frame']:.0f} candidates per "
               f"frame; {b['validation']['validations_per_fit']} per fit.",
