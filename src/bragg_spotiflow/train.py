@@ -1,0 +1,356 @@
+"""Stage ``train``: the 22 fits, one at a time, each exactly resumable (run prompt, section 3.3).
+
+A fit is a deterministic function of (configuration, seed, frozen budget): the batch order depends only on (seed,
+epoch), the initial state on (configuration, seed), the learning rate on the update counter. A resume checkpoint is
+written at least every ``checkpoint_minutes`` and at every validation; a restarted fit continues from the newest
+checkpoint that loads, at the exact position in the batch order. A fit is finished when ``done.json`` exists.
+"""
+
+import os
+import random
+import threading
+import time
+import traceback
+from pathlib import Path
+
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+
+from . import core, data, decode, metrics, split  # noqa: E402
+from . import model as model_mod  # noqa: E402
+
+
+def fit_dir(cfg: dict, config_id: str, seed: int) -> Path:
+    return cfg["machine"]["runs"] / "fits" / f"{config_id}_s{seed}"
+
+
+def load_budget(cfg: dict) -> dict:
+    """The budget frozen by the benchmark stage (epochs, batch, accumulation, precision)."""
+    return core.read_json(cfg["machine"]["runs"] / "benchmark" / "budget.json")
+
+
+def learning_rate(update: int, total: int, lr: float, lr_min: float) -> float:
+    """Cosine decay from ``lr`` at update 0 to ``lr_min`` at the last update."""
+    return lr_min + 0.5 * (lr - lr_min) * (1.0 + np.cos(np.pi * min(update, total) / total))
+
+
+def set_determinism() -> None:
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+    torch.use_deterministic_algorithms(True, warn_only=True)
+
+
+class Watchdog:
+    """Exit the process with an error if :meth:`beat` is not called for ``limit`` seconds (systemd then restarts)."""
+
+    def __init__(self, limit: float = 1800.0):
+        self.limit, self.last, self.active = limit, time.time(), False
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def beat(self):
+        self.last = time.time()
+
+    def _loop(self):
+        while True:
+            time.sleep(30)
+            if self.active and time.time() - self.last > self.limit:
+                core.log(f"WATCHDOG: no progress for {self.limit:.0f} s; exiting so that the service restarts")
+                os._exit(42)
+
+
+@torch.no_grad()
+def predict(cfg: dict, net, frames: np.ndarray, dataset: data.FrameDataset, device, *, batch: int = 32,
+            images_fn=None, beat=None, with_loss: dict | None = None) -> tuple[np.ndarray, dict]:
+    """Candidates of ``frames`` (float32 inference, eval mode) and, if ``with_loss`` gives loss settings, mean losses.
+
+    ``images_fn(frame_ids) -> (B, 1, H, W) float32 tensor`` replaces the cached clean input (counted-noise test).
+    """
+    was_training = net.training
+    net.eval()
+    batches = [frames[i:i + batch] for i in range(0, len(frames), batch)]
+    found, sums, n = [], {}, 0
+    for raw in data.loader(dataset, batches, cfg["machine"]["workers"]):
+        b = data.unpack(raw, device)
+        ids = [int(f) for f in b["frame"]]
+        img = b["img"] if images_fn is None else images_fn(ids).to(device)
+        out = net(img)
+        geometry = data.geometry_tensor(cfg, dataset.alpha[ids], device)
+        found.append(decode.decode_batch(out["heatmaps"][0][:, 0], out["flow"], geometry, ids,
+                                         radius=float(cfg["decode"]["nms_radius_px"]),
+                                         sigma=float(cfg["targets"]["sigma"])))
+        if with_loss is not None:
+            terms = model_mod.spotiflow_loss(out, b, **with_loss)
+            for key, value in terms.items():
+                sums[key] = sums.get(key, 0.0) + float(value) * len(ids)
+            n += len(ids)
+        if beat:
+            beat()
+    net.train(was_training)
+    return np.concatenate(found), {k: v / max(n, 1) for k, v in sums.items()}
+
+
+def validate(cfg: dict, net, val_frames, dataset, group_index, n_groups, centres, device, loss_kwargs, beat) -> dict:
+    start = time.time()
+    pred, losses = predict(cfg, net, val_frames, dataset, device, beat=beat, with_loss=loss_kwargs)
+    scored = metrics.score(pred, val_frames, group_index[val_frames], n_groups, centres,
+                           radius=float(cfg["decode"]["match_radius_px"]))
+    out = metrics.point_scores(scored)
+    out |= {f"loss_{k}": v for k, v in losses.items()}
+    out["seconds"] = time.time() - start
+    return out
+
+
+def _rng_state() -> dict:
+    return {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.random.get_rng_state(),
+            "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
+
+
+def _set_rng_state(state: dict) -> None:
+    random.setstate(state["python"])
+    np.random.set_state(state["numpy"])
+    torch.random.set_rng_state(state["torch"])
+    if state.get("cuda") is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(state["cuda"])
+
+
+def save_checkpoint(folder: Path, payload: dict, keep: int = 2) -> Path:
+    path = folder / f"resume_{payload['update']:07d}.pt"
+    with core.atomic_path(path) as tmp:
+        torch.save(payload, tmp)
+    for old in sorted(folder.glob("resume_*.pt"))[:-keep]:
+        old.unlink()
+    return path
+
+
+def load_checkpoint(folder: Path):
+    """Newest resume checkpoint that loads cleanly, or None."""
+    for path in sorted(folder.glob("resume_*.pt"), reverse=True):
+        try:
+            return torch.load(path, map_location="cpu", weights_only=False)
+        except Exception as error:   # noqa: BLE001 - a torn file falls back to the previous checkpoint
+            core.log(f"checkpoint {path.name} does not load ({error!r}); trying the previous one")
+    return None
+
+
+def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, watchdog=None, context=None,
+            folder: Path | None = None, train_frames=None, val_frames=None, stop_after_update: int | None = None,
+            fit_position: tuple[int, int] = (1, 1)) -> dict:
+    """Train one fit to completion (or to ``stop_after_update``, for the interruption test). Returns ``done.json``."""
+    folder = fit_dir(cfg, config_id, seed) if folder is None else folder
+    folder.mkdir(parents=True, exist_ok=True)
+    if (folder / "done.json").exists():
+        return core.read_json(folder / "done.json")
+    device = torch.device("cuda")
+    set_determinism()
+    t, loss_cfg = cfg["train"], cfg["loss"]
+    _, dice = model_mod.parse_config(config_id)
+    loss_kwargs = {"pos_weight": float(loss_cfg["pos_weight"]),
+                   "positive_threshold": float(loss_cfg["positive_threshold"]),
+                   "dice_weight": float(loss_cfg["dice_weight"]) if dice else 0.0,
+                   "dice_eps": float(loss_cfg["dice_eps"])}
+    context = context or make_context(cfg)
+    manifest, dataset, centres = context["manifest"], context["dataset"], context["centres"]
+    train_frames = context["train_frames"] if train_frames is None else train_frames
+    val_frames = context["val_frames"] if val_frames is None else val_frames
+    batch, epochs, accumulate = int(budget["batch"]), int(budget["epochs"]), int(budget.get("accumulate", 1))
+    amp = budget["precision"] == "float16"
+    per_epoch = len(data.epoch_batches(train_frames, seed, 0, batch))
+    total = per_epoch * epochs
+    validate_every = int(t["validate_every"])
+
+    net = model_mod.build_model(config_id, seed).to(device)
+    net.train()
+    init_hash = model_mod.state_hash(net)
+    optimizer = torch.optim.AdamW((p for p in net.parameters() if p.requires_grad), lr=float(t["lr"]),
+                                  weight_decay=float(t["weight_decay"]))
+    scaler = torch.amp.GradScaler("cuda", enabled=amp)
+    state = {"update": 0, "best": {"irap": -1.0, "epoch": None}, "history": {"train": [], "val": []},
+             "train_seconds": 0.0, "init_hash": init_hash}
+    checkpoint = load_checkpoint(folder)
+    if checkpoint is not None:
+        if checkpoint["fit"] != [config_id, seed] or checkpoint["budget"] != budget:
+            raise core.StopAndAsk(f"{folder} holds a checkpoint of another fit or budget; not overwriting it.")
+        net.load_state_dict(checkpoint["model"])
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        scaler.load_state_dict(checkpoint["scaler"])
+        _set_rng_state(checkpoint["rng"])
+        state = checkpoint["state"]
+        core.log(f"fit {config_id}_s{seed}: resumed at update {state['update']} / {total}")
+    else:
+        torch.manual_seed(ORDER_SEED_BASE + seed)
+        core.write_json(folder / "init.json", {"fit": [config_id, seed], "init_state_sha256": init_hash,
+                                               "budget": budget, "loss": loss_kwargs, "time": core.utc_now(),
+                                               "parameters": sum(p.numel() for p in net.parameters()),
+                                               "trainable": sum(p.numel() for p in net.parameters()
+                                                                if p.requires_grad)})
+        core.log(f"fit {config_id}_s{seed}: start, {total} updates ({epochs} epochs x {per_epoch}), "
+                 f"precision {budget['precision']}, init {init_hash[:12]}")
+
+    # Attempts at the same update: three failures stop the run (run prompt, section 3.3).
+    attempts_path = folder / "attempts.json"
+    attempts = core.read_json(attempts_path) if attempts_path.exists() else []
+    same = [a for a in attempts if a["start_update"] == state["update"]]
+    if len(same) >= 3 and stop_after_update is None:
+        core.write_json(folder / "failed.json", {"fit": [config_id, seed], "update": state["update"],
+                                                 "attempts": same, "time": core.utc_now()})
+        raise core.StopAndAsk(f"Fit {config_id}_s{seed} failed 3 times at update {state['update']}; see "
+                              f"{folder / 'failed.json'}. After fixing the cause, delete attempts.json and "
+                              "failed.json in that folder and start the service again.")
+    attempts.append({"start_update": state["update"], "time": core.utc_now(), "error": None})
+    core.write_json(attempts_path, attempts)
+
+    def checkpoint_now():
+        save_checkpoint(folder, {"fit": [config_id, seed], "budget": budget, "model": net.state_dict(),
+                                 "optimizer": optimizer.state_dict(), "scaler": scaler.state_dict(),
+                                 "rng": _rng_state(), "state": state, "time": core.utc_now()})
+        core.write_json(folder / "history.json", state["history"])
+
+    beat = watchdog.beat if watchdog else (lambda: None)
+    if watchdog:
+        watchdog.active = True
+        beat()
+    last_save = time.time()
+    window, window_n, tick, speed = {}, 0, time.time(), None
+    try:
+        while state["update"] < total:
+            epoch, step = divmod(state["update"], per_epoch)
+            batches = data.epoch_batches(train_frames, seed, epoch, batch)[step:]
+            for raw in data.loader(dataset, batches, cfg["machine"]["workers"]):
+                b = data.unpack(raw, device)
+                lr = learning_rate(state["update"], total, float(t["lr"]), float(t["lr_min"]))
+                for group in optimizer.param_groups:
+                    group["lr"] = lr
+                parts = [b] if accumulate == 1 else [
+                    {k: ([x[i::accumulate] for x in v] if isinstance(v, list) else v[i::accumulate])
+                     for k, v in b.items() if k != "frame"} for i in range(accumulate)]
+                optimizer.zero_grad(set_to_none=True)
+                terms_sum = {}
+                for part in parts:
+                    with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
+                        out = net(part["img"])
+                    terms = model_mod.spotiflow_loss(out, part, **loss_kwargs)
+                    share = len(part["img"]) / len(b["img"])
+                    scaler.scale(terms["loss"] * share).backward()
+                    for key, value in terms.items():
+                        terms_sum[key] = terms_sum.get(key, 0.0) + float(value.detach()) * share
+                if not np.isfinite(terms_sum["loss"]):
+                    raise FloatingPointError(f"non-finite loss at update {state['update']}: {terms_sum}")
+                scaler.step(optimizer)
+                scaler.update()
+                state["update"] += 1
+                beat()
+                for key, value in terms_sum.items():
+                    window[key] = window.get(key, 0.0) + value
+                window_n += 1
+                if state["update"] % 200 == 0 or state["update"] == total:
+                    now = time.time()
+                    rate = (now - tick) / window_n
+                    speed = rate if speed is None else 0.7 * speed + 0.3 * rate
+                    state["train_seconds"] += now - tick
+                    state["history"]["train"].append({"update": state["update"], "lr": lr, "s_per_update": rate,
+                                                      **{k: v / window_n for k, v in window.items()}})
+                    window, window_n, tick = {}, 0, now
+                    if status:
+                        remaining = (total - state["update"]) * speed
+                        fits_left = fit_position[1] - fit_position[0]
+                        status.set(fit=f"{config_id}_s{seed}", fit_index=f"{fit_position[0]} of {fit_position[1]}",
+                                   update=f"{state['update']} / {total}",
+                                   epoch=f"{state['update'] / per_epoch:.2f} / {epochs}",
+                                   s_per_update=round(speed, 4), eta_fit=_eta(remaining),
+                                   eta_run=_eta(remaining + fits_left * total * speed),
+                                   best_val_irap=state["best"]["irap"] if state["best"]["epoch"] else None)
+                at_epoch_end = state["update"] % per_epoch == 0
+                epoch_done = state["update"] // per_epoch
+                if at_epoch_end and (epoch_done % validate_every == 0 or state["update"] == total):
+                    result = validate(cfg, net, val_frames, dataset, context["group_index"], context["n_groups"],
+                                      centres, device, loss_kwargs, beat)
+                    result |= {"epoch": epoch_done, "update": state["update"]}
+                    state["history"]["val"].append(result)
+                    if result["irap"] > state["best"]["irap"]:      # ties keep the earlier epoch
+                        state["best"] = {"irap": result["irap"], "epoch": epoch_done, "ap": result["ap"]}
+                        with core.atomic_path(folder / "best.pt") as tmp:
+                            torch.save({"model": net.state_dict(), "epoch": epoch_done, "update": state["update"],
+                                        "val": result, "fit": [config_id, seed]}, tmp)
+                    core.log(f"fit {config_id}_s{seed}: epoch {epoch_done} val IR-AP {result['irap']:.4f} "
+                             f"AP {result['ap']:.4f} (best {state['best']['irap']:.4f} at epoch "
+                             f"{state['best']['epoch']}), {result['seconds']:.0f} s")
+                    if status:
+                        status.set(last_val_irap=f"{result['irap']:.4f} (epoch {epoch_done})",
+                                   best_val_irap=f"{state['best']['irap']:.4f} (epoch {state['best']['epoch']})")
+                    tick = time.time()
+                    checkpoint_now()
+                    last_save = time.time()
+                elif time.time() - last_save > 60.0 * float(t["checkpoint_minutes"]):
+                    checkpoint_now()
+                    last_save = time.time()
+                if stop_after_update is not None and state["update"] >= stop_after_update:
+                    checkpoint_now()
+                    return {"stopped_at": state["update"], "state_sha256": model_mod.state_hash(net)}
+    except core.StopAndAsk:
+        raise
+    except Exception:
+        attempts[-1]["error"] = traceback.format_exc()[-2000:]
+        core.write_json(attempts_path, attempts)
+        raise
+    finally:
+        if watchdog:
+            watchdog.active = False
+
+    checkpoint_now()
+    done = {"fit": [config_id, seed], "updates": state["update"], "epochs": epochs, "budget": budget,
+            "best": state["best"], "final_val": state["history"]["val"][-1], "init_state_sha256": state["init_hash"],
+            "final_state_sha256": model_mod.state_hash(net), "best_checkpoint_sha256": core.sha256_file(
+                folder / "best.pt"), "train_seconds": state["train_seconds"], "loss": loss_kwargs,
+            "commit": core.git_commit(), "split_sha256": context["split_sha256"], "time": core.utc_now()}
+    core.write_json(folder / "done.json", done)
+    core.log(f"fit {config_id}_s{seed}: DONE, best val IR-AP {state['best']['irap']:.4f} at epoch "
+             f"{state['best']['epoch']}")
+    return done
+
+
+ORDER_SEED_BASE = 2_000_003
+
+
+def _eta(seconds: float) -> str:
+    finish = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(time.time() + seconds))
+    return f"{seconds / 3600:.1f} h ({finish})"
+
+
+def make_context(cfg: dict) -> dict:
+    """Everything the fits share: manifest, dataset, references, frames and group indices."""
+    manifest = split.load_manifest(cfg)
+    groups = {g: i for i, g in enumerate(sorted(manifest["group"].unique()))}
+    summary = core.read_json(cfg["machine"]["runs"] / "split" / "split.json")
+    return {"manifest": manifest, "dataset": data.FrameDataset(cfg, manifest),
+            "centres": data.load_references(cfg), "train_frames": data.frames_of(manifest, "train"),
+            "val_frames": data.frames_of(manifest, "val"),
+            "group_index": manifest["group"].map(groups).to_numpy(), "n_groups": len(groups),
+            "split_sha256": summary["split_sha256"]}
+
+
+def run(cfg: dict, status=None, force: bool = False) -> None:
+    if not core.marker_valid(cfg, "gate", verify_hashes=False):
+        raise core.StopAndAsk("Training needs the review gate first: run `python run.py gate` (or `all`).")
+    budget = load_budget(cfg)
+    fits = [(str(c), int(s)) for c, s in cfg["fits"]]
+    context = make_context(cfg)
+    watchdog = Watchdog()
+    for k, (config_id, seed) in enumerate(fits):
+        folder = fit_dir(cfg, config_id, seed)
+        if (folder / "done.json").exists():
+            continue
+        if status:
+            status.set(fits_done=f"{sum((fit_dir(cfg, c, s) / 'done.json').exists() for c, s in fits)} of "
+                                 f"{len(fits)}", fit=f"{config_id}_s{seed}")
+        run_fit(cfg, config_id, seed, budget, status=status, watchdog=watchdog, context=context,
+                fit_position=(k + 1, len(fits)))
+    done = [core.read_json(fit_dir(cfg, c, s) / "done.json") for c, s in fits]
+    if status:
+        status.set(fits_done=f"{len(done)} of {len(fits)}", fit=None, update=None, epoch=None, eta_fit=None,
+                   eta_run=None)
+    core.write_marker(cfg, "train", inputs={"budget": budget, "split_sha256": context["split_sha256"]},
+                      settings={"fits": cfg["fits"], "train": cfg["train"], "loss": cfg["loss"]},
+                      outputs=[fit_dir(cfg, c, s) / "done.json" for c, s in fits],
+                      extra={"best_val_irap": {f"{d['fit'][0]}_s{d['fit'][1]}": d["best"]["irap"] for d in done}})
