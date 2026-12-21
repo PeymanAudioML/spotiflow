@@ -16,7 +16,11 @@ split:
   # check: every pair of the 34 catalog materials correlates >= 0.99, because rings 0..3 hold the unscattered peak.
   # Rings 4..127 (outside it) separate known-different (max 0.946) from known-same (min 0.9994) structures.
   fingerprint: {r_min: 4, transform: raw}
-  fingerprint_status: "PROVISIONAL - deviates from the plan's definition; needs Peyman's approval before training"
+  fingerprint_status: "approved by Peyman on 21 December 2026 (deviates from the plan's rings 0..127)"
+  # Crystals removed from the study after the split was drawn. Their split assignment stays on record (so the other
+  # crystals keep theirs); all their frames are ineligible.
+  excluded_crystals:
+    151e7407-e9f9-4e46-97c9-7d36b8b2ac7d: "dropped by Peyman on 21 December 2026: A7 accepts 0 to 4 centres per frame (dense, weak dataPots lattice) although dataMeas shows disks"
 labels:
   version: a7-28ccdd4-nominal-alpha-v1
 targets:
@@ -36,7 +40,7 @@ train:
   batch: 16
   epochs: 50
   # auto = the result of the float16-against-float32 check (tests.json); float16 or float32 = Peyman's explicit choice.
-  precision: auto
+  precision: float32     # Peyman's choice, 21 December 2026 (float16 met the plan's loss criterion; see AGENT_LOG, finding F)
   lr_min: 1.0e-6
   validate_every: 5
   checkpoint_minutes: 15

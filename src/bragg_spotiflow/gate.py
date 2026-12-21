@@ -40,7 +40,11 @@ def render(cfg: dict, audit, split, labels, cache, tests, bench, budget, reasons
     lines += ["## 2. Crystal groups and split", "",
               f"- {split['crystals']} crystals in {split['groups']} groups ({split['groups_with_several_crystals']} "
               f"groups of {split['largest_group']}); {len(split['merges'])} merges, all by near-duplicate fingerprint.",
-              f"- Crystals per split: {split['crystals_per_split']}; groups: {split['groups_per_split']}.",
+              f"- Crystals per split as drawn: {split['crystals_per_split']}; in use: "
+              f"{split['crystals_in_use_per_split']}; groups in use: {split['groups_in_use_per_split']}.",
+              "- Crystals excluded by decision: " + ("; ".join(
+                  f"`{c[:8]}` ({v['split']} split): {v['reason']}" for c, v in split["excluded_crystals"].items())
+                  or "none") + ".",
               f"- Eligible frames per split: {split['eligible_frames_per_split']}.",
               f"- Split SHA-256: `{split['split_sha256']}`; seed {split['seed']}.",
               f"- Fingerprint status: **{split['fingerprint_status']}**.", "",
@@ -78,8 +82,8 @@ def render(cfg: dict, audit, split, labels, cache, tests, bench, budget, reasons
                            f"{v['ignored_median']:.0f} ignore pixels per frame"
                            for c, v in labels["crystals_with_few_centres"]["crystals"].items()) or "none") + ". "
               "For `151e7407` dataPots holds a very dense, weak lattice, so almost every candidate fails z >= 7 while "
-              "dataMeas shows clear disks: `review/anomalous_crystal_151e7407.png`. It is 75 of the training frames "
-              "(0.28%). Excluding it is Peyman's call; nothing was excluded.", ""]
+              "dataMeas shows clear disks: `review/anomalous_crystal_151e7407.png`. Whether such a crystal is used "
+              "is Peyman's decision (see the excluded crystals in section 2).", ""]
     v = cache["verify"]
     lines += ["## 4. Target cache", "",
               f"- {cache['shards']} shards, {cache['bytes'] / 1e9:.1f} GB float16 on instance storage (rebuildable).",
@@ -189,6 +193,19 @@ def run(cfg: dict, status=None, force: bool = False) -> None:
             f"as a second criterion. float16: {est['float16']['total_days']:.1f} days for the fits; float32: "
             f"{est['float32']['total_days']:.1f} days. Choose one (set `train.precision` in configs/study.yaml); "
             "until then float32 is in force.")
+    # Cost for the frames now in training (the benchmark's seconds per update and validation time, current counts).
+    from . import data as data_mod
+    from . import split as split_mod
+    n_train = len(data_mod.frames_of(split_mod.load_manifest(cfg), "train"))
+    per_epoch = -(-n_train // int(bench["batch"]))
+    updates = per_epoch * int(bench["epochs"])
+    n_val = bench["validation"]["validations_per_fit"]
+    for p_name, e in est.items():
+        per_fit = {c: (updates * bench["runs"][f"{c}/{p_name}"]["s_per_update"]
+                       + n_val * bench["validation"]["seconds"]) / 3600 for c in ("C1", "C2")}
+        hours = sum(per_fit["C2" if str(c).endswith("2") else "C1"] for c, _ in cfg["fits"])
+        e.update(hours_per_fit=per_fit, total_gpu_hours=hours, total_days=hours / 24)
+    bench = dict(bench, updates_per_epoch=per_epoch, updates_per_fit=updates, training_frames=n_train)
     days = est[precision]["total_days"]
     if days > float(cfg["gate"]["max_days"]):
         reasons.append(f"The estimated time for the {bench['fits']} fits in {precision} is {days:.1f} days, above "
@@ -199,6 +216,7 @@ def run(cfg: dict, status=None, force: bool = False) -> None:
                     render(cfg, audit, split, labels, cache, tests, bench, dict(budget, precision_source=source),
                            reasons))
     inputs = {"split": split["split_sha256"], "budget": budget, "reasons": reasons}
+    budget |= {"updates_per_epoch": per_epoch, "updates_per_fit": updates, "training_frames": n_train}
     if reasons and not approved.exists():
         raise core.StopAndAsk("Review gate before training: " + " | ".join(reasons) + " | Read "
                               f"{runs / 'review' / 'PRE_TRAINING.md'}; approve with `touch {approved}` and "

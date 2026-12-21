@@ -340,6 +340,10 @@ def run(cfg: dict, status=None, force: bool = False) -> None:
     budget = load_budget(cfg)
     fits = [(str(c), int(s)) for c, s in cfg["fits"]]
     context = make_context(cfg)
+    per_epoch = len(data.epoch_batches(context["train_frames"], 0, 0, int(budget["batch"])))
+    if "updates_per_epoch" in budget and budget["updates_per_epoch"] != per_epoch:
+        raise core.StopAndAsk(f"The frozen budget was made for {budget['updates_per_epoch']} updates per epoch, the "
+                              f"training frames now give {per_epoch}. Run `python run.py gate` again.")
     watchdog = Watchdog()
     for k, (config_id, seed) in enumerate(fits):
         folder = fit_dir(cfg, config_id, seed)

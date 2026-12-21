@@ -190,6 +190,16 @@ def run(cfg: dict, status=None, force: bool = False) -> None:
                         on="crystal", how="left")
 
     manifest = manifest.merge(table[["crystal", "group", "split"]], on="crystal", how="left")
+    # Crystals dropped by decision after the split was drawn: assignment kept, frames ineligible.
+    excluded = dict(s.get("excluded_crystals") or {})
+    unknown = sorted(set(excluded) - set(crystals))
+    if unknown:
+        raise core.StopAndAsk(f"split.excluded_crystals names crystals that are not in the data: {unknown}")
+    for crystal, reason in excluded.items():
+        rows = (manifest["crystal"] == crystal) & manifest["eligible"]
+        manifest.loc[rows, "exclusion"] = f"crystal excluded: {reason}"
+        manifest.loc[rows, "eligible"] = False
+    table["excluded"] = table["crystal"].isin(excluded)
     lines = "\n".join(f"{r.crystal},{r.group},{r.split}" for r in table.sort_values("crystal").itertuples())
     split_hash = hashlib.sha256(lines.encode()).hexdigest()
 
@@ -234,6 +244,11 @@ def run(cfg: dict, status=None, force: bool = False) -> None:
         "largest_group": int(members.map(len).max()),
         "merges": groups.merges, "pairs_in_report_band": sorted(near, key=lambda p: -p["correlation"]),
         "crystals_per_split": counts(table, "split"),
+        "excluded_crystals": {c: {"reason": r, "split": table.set_index("crystal").loc[c, "split"]}
+                              for c, r in excluded.items()},
+        "crystals_in_use_per_split": counts(table[~table["excluded"]], "split"),
+        "groups_in_use_per_split": {k: int(v) for k, v in table[~table["excluded"]].groupby("split")[
+            "group"].nunique().items()},
         "groups_per_split": {k: int(v) for k, v in table.groupby("split")["group"].nunique().items()},
         "fractions_actual": {k: round(v / n, 4) for k, v in counts(table, "split").items()},
         "frames_per_split": counts(manifest, "split"), "eligible_frames_per_split": counts(eligible, "split"),
@@ -256,7 +271,8 @@ def run(cfg: dict, status=None, force: bool = False) -> None:
     with core.atomic_path(out_dir / "crystals.csv") as tmp:
         table.to_csv(tmp, index=False)
     core.write_json(out_dir / "split.json", summary)
-    core.log(f"split: {n} crystals in {len(group_ids)} groups; crystals per split {summary['crystals_per_split']}; "
+    core.log(f"split: {n} crystals in {len(group_ids)} groups; crystals in use per split "
+             f"{summary['crystals_in_use_per_split']} ({len(excluded)} excluded); "
              f"fingerprint check in use passed={in_use['passed']}, plan's literal definition passed="
              f"{check['plan (rings 0..127, raw)']['passed']}; hash {split_hash[:12]}")
     if not summary["passed"]:
