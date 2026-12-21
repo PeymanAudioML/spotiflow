@@ -43,9 +43,15 @@ def beam_radius_px(alpha_mrad: float) -> float:
 
 
 def geometry_mask(alpha_mrad: float) -> np.ndarray:
-    """Pixels where A7 can accept a centre: farther than the beam radius from (128, 128) and at least 2 px from every
-    edge. It depends only on acquisition geometry, so it is also used at inference."""
-    return (_RADIUS > beam_radius_px(alpha_mrad)) & (_EDGE >= 2)
+    """Pixels that can be the nearest pixel of a centre A7 accepts. It depends only on acquisition geometry, so it is
+    also the eligibility mask at inference.
+
+    A7 accepts a refined centre farther than the beam radius ``r`` from (128, 128) and at least 2 px from every edge.
+    The nearest pixel of such a centre is at least 2 px from the edge, and its own distance from (128, 128) exceeds
+    ``r - sqrt(0.5)`` (rounding moves a point by at most half a pixel diagonal). Using ``> r`` on pixel centres would
+    leave about 1 in 12,000 accepted centres on an unsupervised pixel.
+    """
+    return (_RADIUS > beam_radius_px(alpha_mrad) - np.sqrt(0.5)) & (_EDGE >= 2)
 
 
 def valid_mask(alpha_mrad: float, ignore_bits: np.ndarray) -> np.ndarray:
@@ -174,6 +180,18 @@ def verify(cfg: dict, n_frames: int = 60, seed: int = 0) -> dict:
     worst = {name: 0.0 for name in SLICES}
     exact = {name: True for name in SLICES}
     centres_lost = 0
+    # Every accepted centre of every eligible frame must sit on a supervised finest-level pixel. (A coarse pixel is
+    # supervised if any of its fine pixels is, so this also covers the coarser levels; they are checked on the sample.)
+    lost_fine, n_centres = 0, 0
+    geometry = {float(a): geometry_mask(float(a)) for a in cfg["data"]["angles_mrad"]}
+    for frame, alpha in zip(eligible["frame"].to_numpy(), eligible["alpha_mrad"].to_numpy()):
+        a, b = centres["start"][frame], centres["start"][frame + 1]
+        if a == b:
+            continue
+        r, c = np.rint(centres["row"][a:b]).astype(int), np.rint(centres["col"][a:b]).astype(int)
+        bits = np.unpackbits(ignore[frame]).reshape(SIZE, SIZE).astype(bool)
+        lost_fine += int((~geometry[float(alpha)][r, c] | bits[r, c]).sum())
+        n_centres += int(b - a)
     for k, frame in enumerate(picks):
         item = dataset[k]
         record = cache.record(frame)
@@ -191,7 +209,8 @@ def verify(cfg: dict, n_frames: int = 60, seed: int = 0) -> dict:
             centres_lost += int((~level[pts[:, 0] // 2**lv, pts[:, 1] // 2**lv]).sum())
     return {"frames": len(picks), "max_abs_difference": worst, "equal_after_float16_rounding": exact,
             "valid_centres_unsupervised_at_some_level": centres_lost,
-            "passed": bool(all(exact.values()) and centres_lost == 0)}
+            "all_frames_centres_checked": n_centres, "all_frames_centres_on_unsupervised_pixel": lost_fine,
+            "passed": bool(all(exact.values()) and centres_lost == 0 and lost_fine == 0)}
 
 
 def run(cfg: dict, status=None, force: bool = False) -> None:

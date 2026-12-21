@@ -199,6 +199,10 @@ def run(cfg: dict, status=None, force: bool = False) -> None:
     frame = manifest.assign(count=count, ignored=np.unpackbits(ignore, axis=1).sum(axis=1))
     by_angle = frame.groupby("alpha_mrad")["count"].agg(["size", "min", "median", "max", "sum"])
     by_thickness = frame.groupby("thickness_A")["count"].median()
+    per_crystal = frame.groupby("crystal").agg(median=("count", "median"), minimum=("count", "min"),
+                                               maximum=("count", "max"), empty_frames=("count", lambda c: int(
+                                                   (c == 0).sum())), ignored_median=("ignored", "median"))
+    sparse = per_crystal[per_crystal["median"] < 50]
     summary = {
         "version": cfg["labels"]["version"], "a7": a7, "frames": int(n_frames), "centres": int(count.sum()),
         "frames_without_centres": int((count == 0).sum()), "values_finite_nonnegative": finite,
@@ -206,6 +210,11 @@ def run(cfg: dict, status=None, force: bool = False) -> None:
         "ignored_pixels_per_frame_median": float(frame["ignored"].median()),
         "by_angle": {str(k): {kk: float(vv) for kk, vv in v.items()} for k, v in by_angle.to_dict("index").items()},
         "median_by_thickness_A": {str(int(k)): float(v) for k, v in by_thickness.items()},
+        "crystals_with_few_centres": {
+            "rule": "median below 50 centres per frame", "crystals": {
+                c: {k: float(v) for k, v in row.items()} for c, row in sparse.to_dict("index").items()},
+            "note": "A7 was applied unchanged. Where dataPots holds very dense, weak peaks (a large unit cell), most "
+                    "candidates fail z >= 7 and become ignore pixels; the frames keep background supervision."},
         "prior_labels_check": prior, "fixtures_check": fixtures,
         "alpha_rule": "nominal semiangle (closest of 1, 2, 4 mrad to the probe half-maximum radius), as in the "
                       "earlier labels.npz; the direct-beam exclusion radius is 1 + alpha 1e-3 / (lambda dq)",
