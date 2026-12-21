@@ -10,8 +10,13 @@ data:
 split:
   fractions: {train: 0.90, val: 0.05, test: 0.05}
   seed: 0
-  duplicate_correlation: 0.99      # provisional until checked on the 34 catalog crystals, then frozen in split.json
+  duplicate_correlation: 0.99      # the plan's threshold, unchanged
   report_band: [0.95, 0.99]
+  # Radial dataPots profile used as the structure fingerprint. The plan's literal profile (rings 0..127) fails its own
+  # check: every pair of the 34 catalog materials correlates >= 0.99, because rings 0..3 hold the unscattered peak.
+  # Rings 4..127 (outside it) separate known-different (max 0.946) from known-same (min 0.9994) structures.
+  fingerprint: {r_min: 4, transform: raw}
+  fingerprint_status: "PROVISIONAL - deviates from the plan's definition; needs Peyman's approval before training"
 labels:
   version: a7-28ccdd4-nominal-alpha-v1
 targets:
