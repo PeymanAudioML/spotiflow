@@ -1,0 +1,170 @@
+#!/usr/bin/env python
+"""Preview of a fit's predictions on VALIDATION frames: heatmap and TP / FP / FN overlays.
+
+    python launch/preview_predictions.py [FIT]        # FIT like C1_s0; default: the fit now training
+
+Read-only on the fit: it loads the newest resume checkpoint (or ``best.pt`` of a finished fit) into its own copy of
+the model. It never reads the test split. The threshold is the one that maximizes count F1 on the whole validation
+split for this checkpoint, the rule the study uses. It shares the GPU with training for about half a minute; this
+slows the running fit slightly and does not change its results.
+
+Output: ``<runs>/review/preview_<FIT>_update<N>.png`` and ``.json``.
+"""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+import matplotlib  # noqa: E402
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt  # noqa: E402
+from matplotlib.lines import Line2D  # noqa: E402
+from matplotlib.patches import Circle, Rectangle  # noqa: E402
+
+from bragg_spotiflow import cache, core, data, evaluate, labels, metrics, train  # noqa: E402
+from bragg_spotiflow import model as model_mod  # noqa: E402
+
+GAMMA = 0.6
+INIT = {"A": "general", "B": "synth_complex", "C": "random", "D": "fluo_live", "E": "hybiss"}
+
+
+def main() -> None:
+    cfg = core.load_config()
+    runs = cfg["machine"]["runs"]
+    name = sys.argv[1] if len(sys.argv) > 1 else core.read_json(runs / "status.json").get("fit")
+    config_id, seed = name.split("_s")
+    folder = runs / "fits" / name
+    device = torch.device("cuda")
+    net = model_mod.build_model(config_id, int(seed))
+    if (folder / "done.json").exists():
+        best = torch.load(folder / "best.pt", map_location="cpu", weights_only=False)
+        net.load_state_dict(best["model"])
+        update, stage = best["update"], f"best checkpoint (epoch {best['epoch']})"
+    else:
+        checkpoint = train.load_checkpoint(folder)
+        net.load_state_dict(checkpoint["model"])
+        update = checkpoint["state"]["update"]
+        stage = "still training"
+    total = core.read_json(runs / "benchmark" / "budget.json")["updates_per_fit"]
+    net = net.to(device).eval()
+    context = train.make_context(cfg)
+    val = context["val_frames"]
+    pred, _ = train.predict(cfg, net, val, context["dataset"], device)
+    group_ids = np.unique(context["group_index"][val])
+    local = np.full(context["n_groups"], -1)
+    local[group_ids] = np.arange(len(group_ids))
+    scored = metrics.score(pred, val, local[context["group_index"][val]], len(group_ids), context["centres"],
+                           radius=float(cfg["decode"]["match_radius_px"]))
+    v3 = metrics.load_v3(cfg)
+    weights = v3.reference_weights(scored.ref_strength, scored.ref_frame, scored.frame_group, scored.n_groups,
+                                   metrics.PRIMARY)
+    chosen = evaluate.choose_thresholds(scored, weights.weight, float(cfg["decode"]["max_fp_per_frame"]))["f1"]
+    point = metrics.point_scores(scored)
+    threshold = chosen["threshold"]
+
+    # Three validation frames fixed by rule: the first validation group (sorted), 200 A, one per angle.
+    m = context["manifest"]
+    rows = m[(m["split"] == "val") & m["eligible"]]
+    rows = rows[(rows["group"] == sorted(rows["group"].unique())[0]) & (rows["thickness_A"] == 200)]
+    rows = rows.sort_values(["crystal", "alpha_mrad"]).groupby("alpha_mrad").head(1).sort_values("alpha_mrad")
+    frames = rows["frame"].to_numpy()
+    items = [context["dataset"][int(f)] for f in frames]
+    batch = data.unpack({"rec": torch.stack([i["rec"] for i in items]),
+                         "valid": torch.stack([i["valid"] for i in items]),
+                         "frame": torch.tensor([i["frame"] for i in items])}, device)
+    with torch.no_grad():
+        prob = torch.sigmoid(net(batch["img"])["heatmaps"][0][:, 0]).cpu().numpy()
+    images = batch["img"][:, 0].cpu().numpy() ** GAMMA
+    centres, _ = labels.load(cfg)
+
+    lo, hi = 80, 176
+    fig, axes = plt.subplots(3, 5, figsize=(24, 15.2))
+    summary = []
+    for i, (frame, row) in enumerate(zip(frames, rows.itertuples())):
+        ref = labels.frame_centres(centres, int(frame))
+        a, b = np.searchsorted(pred["frame"], [frame, frame + 1])
+        cand = pred[a:b]
+        cand = cand[cand["score"] >= threshold]
+        index, _ = metrics.ranked_matches(np.column_stack([cand["row"], cand["col"]]), ref[:, :2], 2.0)
+        tp, fp = cand[index >= 0], cand[index < 0]
+        missed = np.ones(len(ref), bool)
+        missed[index[index >= 0]] = False
+        order = np.argsort(-ref[:, 3], kind="stable")
+        percentile = np.empty(len(ref))
+        percentile[order] = (np.arange(len(ref)) + 0.5) / len(ref)
+        strong, weak = percentile <= 0.10, percentile > 0.75
+        found = ~missed
+        summary.append({"frame": int(frame), "alpha_mrad": float(row.alpha_mrad), "references": int(len(ref)),
+                        "tp": int(len(tp)), "fp": int(len(fp)), "fn": int(missed.sum()),
+                        "strong_found": f"{int(found[strong].sum())} of {int(strong.sum())}",
+                        "weak_found": f"{int(found[weak].sum())} of {int(weak.sum())}"})
+        ax = axes[i]
+        ax[0].imshow(images[i], cmap="gray", vmin=0, vmax=1)
+        ax[0].set_ylabel(f"{row.alpha_mrad:g} mrad", fontsize=14)
+        ax[1].imshow(images[i], cmap="gray", vmin=0, vmax=1)
+        ax[1].scatter(ref[:, 1], ref[:, 0], s=12, facecolors="none", edgecolors="#00d5ff", linewidths=0.5)
+        ax[1].text(6, 13, f"{len(ref)} ground-truth centres", color="white", fontsize=10, fontweight="bold",
+                   bbox={"facecolor": "black", "alpha": 0.65, "edgecolor": "none", "pad": 2.5})
+        ax[2].imshow(prob[i], cmap="viridis", vmin=0, vmax=1)
+        for k, (x0, x1) in ((3, (0, 256)), (4, (lo, hi))):
+            scale = 1.0 if k == 3 else 3.0
+            ax[k].imshow(images[i], cmap="gray", vmin=0, vmax=1)
+            ax[k].scatter(ref[missed, 1], ref[missed, 0], s=13 * scale, marker="s", facecolors="none",
+                          edgecolors="#3fa7ff", linewidths=0.6)
+            ax[k].scatter(fp["col"], fp["row"], s=16 * scale, marker="x", color="red", linewidths=0.8)
+            ax[k].scatter(tp["col"], tp["row"], s=26 * scale, facecolors="none", edgecolors="lime", linewidths=0.9)
+            ax[k].add_patch(Circle((128, 128), cache.beam_radius_px(row.alpha_mrad), fill=False, ec="white", ls="--",
+                                   lw=0.8))
+            ax[k].set_xlim(x0, x1); ax[k].set_ylim(x1, x0)
+        ax[3].add_patch(Rectangle((lo, lo), hi - lo, hi - lo, fill=False, ec="white", lw=0.8))
+        ax[3].text(6, 13, f"found {len(tp)}, false {len(fp)}, missed {int(missed.sum())}", color="white", fontsize=10,
+                   fontweight="bold", bbox={"facecolor": "black", "alpha": 0.65, "edgecolor": "none", "pad": 2.5})
+        ax[3].text(6, 250, f"strong found {summary[-1]['strong_found']}; weak found {summary[-1]['weak_found']}",
+                   color="white", fontsize=9, bbox={"facecolor": "black", "alpha": 0.65, "edgecolor": "none",
+                                                    "pad": 2.5})
+        for axis in ax:
+            axis.set_xticks([]); axis.set_yticks([])
+    for axis, title in zip(axes[0], ("1. Input (what the model sees)", "2. Ground truth (A7 centres)",
+                                     "3. Model output: heatmap of predicted centres",
+                                     "4. Predictions against ground truth", "5. Zoom on the centre (white box)")):
+        axis.annotate(title, (0.5, 1.03), xycoords="axes fraction", ha="center", fontsize=13, fontweight="bold")
+    crystal = rows.iloc[0]["crystal"][:8]
+    fig.suptitle(f"PREVIEW on validation frames: fit {name} ({INIT[config_id[0]]} start), {stage}, after "
+                 f"{update:,} of {total:,} updates ({100 * update / total:.0f}%)", fontsize=16, y=0.995)
+    fig.text(0.5, 0.967, f"Validation crystal {crystal}, thickness 200 Å. Threshold: probability "
+             f"{chosen['probability']:.2f}, the value that maximizes F1 on all {len(val):,} validation frames for "
+             f"this checkpoint.\nWhole validation split at this point: IR-AP {point['irap']:.3f}, precision "
+             f"{chosen['val_precision']:.2f}, recall {chosen['val_recall']:.2f}, "
+             f"{chosen['val_fp_per_frame']:.0f} false detections per frame. Not a final result: the test set is "
+             "closed and training continues.", ha="center", va="top", fontsize=11)
+    handles = [Line2D([], [], marker="o", ls="", mfc="none", mec="lime", ms=9),
+               Line2D([], [], marker="x", ls="", color="red", ms=8),
+               Line2D([], [], marker="s", ls="", mfc="none", mec="#3fa7ff", ms=7),
+               Line2D([], [], marker="o", ls="", mfc="none", mec="#00d5ff", ms=6),
+               Line2D([], [], color="white", ls="--")]
+    legend = fig.legend(handles, ["TP: predicted centre within 2 px of a ground-truth centre (found)",
+                                  "FP: predicted centre with no ground-truth centre (false detection)",
+                                  "FN: ground-truth centre with no prediction (missed)", "ground-truth centre",
+                                  "direct-beam exclusion"], loc="lower center", ncol=5, fontsize=10.5,
+                        facecolor="black", edgecolor="gray", bbox_to_anchor=(0.5, 0.004))
+    for text in legend.get_texts():
+        text.set_color("white")
+    fig.tight_layout(rect=(0, 0.035, 1, 0.935))
+    out = runs / "review" / f"preview_{name}_update{update}.png"
+    with core.atomic_path(out) as tmp:
+        fig.savefig(tmp, dpi=90, format="png")
+    plt.close(fig)
+    core.write_json(out.with_suffix(".json"), {"fit": name, "update": update, "updates_total": total,
+                                               "validation": {**point, **chosen}, "frames": summary})
+    print(out)
+    print({"update": update, "val_irap": round(point["irap"], 4), **{k: round(v, 3) for k, v in chosen.items()}})
+    for row in summary:
+        print(row)
+
+
+if __name__ == "__main__":
+    main()
