@@ -263,7 +263,7 @@ def render_status(f: dict) -> str:
     else:
         lines.append(f"- GPU: NOT AVAILABLE ({gpu.get('error')})")
     lines.append("- Disk free (GB): " + ", ".join(f"{k}: {v}" for k, v in f.get("disk_free_GB", {}).items()))
-    lines.append(f"- Service starts so far: {f.get('service_starts')}")
+    lines.append(f"- Starts of run.py so far (manual runs and service starts together): {f.get('service_starts')}")
     lines.append(f"- Last error: {f.get('last_error')}")
     lines += ["", "Details: `AGENT_LOG.md`, `stages/*.done.json`, `logs/`, `journalctl -u spotiflow-bragg -n 100`.", ""]
     return "\n".join(lines)
