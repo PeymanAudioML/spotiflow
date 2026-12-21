@@ -42,6 +42,13 @@ def label_file(a7, path: Path, alpha: float) -> dict:
     count, rows, cols, zs, igs, ignore = [], [], [], [], [], []
     for t in range(pots.shape[2]):
         plane = np.ascontiguousarray(pots[:, :, t]).astype(np.float32, copy=False)
+        if not plane.any():
+            # An all-zero plane has no reference (the audit marks the frame ineligible); A7 is not applied to it.
+            count.append(0)
+            for store in (rows, cols, zs, igs):
+                store.append(np.empty(0, np.float64))
+            ignore.append(np.zeros(8192, np.uint8))
+            continue
         result = a7.detect_a7(plane, qx=qx, qy=qy, alpha_mrad=alpha, energy_kV=a7.ENERGY_KV)
         peaks = result.peaks
         count.append(len(peaks))
