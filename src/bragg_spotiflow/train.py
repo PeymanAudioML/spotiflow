@@ -116,7 +116,7 @@ def _set_rng_state(state: dict) -> None:
 
 
 def save_checkpoint(folder: Path, payload: dict, keep: int = 2) -> Path:
-    path = folder / f"resume_{payload['update']:07d}.pt"
+    path = folder / f"resume_{payload['state']['update']:07d}.pt"
     with core.atomic_path(path) as tmp:
         torch.save(payload, tmp)
     for old in sorted(folder.glob("resume_*.pt"))[:-keep]:
