@@ -323,15 +323,19 @@ def make_context(cfg: dict) -> dict:
     manifest = split.load_manifest(cfg)
     groups = {g: i for i, g in enumerate(sorted(manifest["group"].unique()))}
     summary = core.read_json(cfg["machine"]["runs"] / "split" / "split.json")
+    frames = {name: data.frames_of(manifest, name) for name in ("train", "val", "test")}
+    if cfg.get("smoke"):
+        # Smoke test: two training crystals, every 30th validation and test frame (all groups, all angles).
+        frames = {"train": frames["train"][:160], "val": frames["val"][::30], "test": frames["test"][::30]}
     return {"manifest": manifest, "dataset": data.FrameDataset(cfg, manifest),
-            "centres": data.load_references(cfg), "train_frames": data.frames_of(manifest, "train"),
-            "val_frames": data.frames_of(manifest, "val"),
+            "centres": data.load_references(cfg), "train_frames": frames["train"],
+            "val_frames": frames["val"], "test_frames": frames["test"],
             "group_index": manifest["group"].map(groups).to_numpy(), "n_groups": len(groups),
             "split_sha256": summary["split_sha256"]}
 
 
 def run(cfg: dict, status=None, force: bool = False) -> None:
-    if not core.marker_valid(cfg, "gate", verify_hashes=False):
+    if not cfg.get("smoke") and not core.marker_valid(cfg, "gate", verify_hashes=False):
         raise core.StopAndAsk("Training needs the review gate first: run `python run.py gate` (or `all`).")
     budget = load_budget(cfg)
     fits = [(str(c), int(s)) for c, s in cfg["fits"]]

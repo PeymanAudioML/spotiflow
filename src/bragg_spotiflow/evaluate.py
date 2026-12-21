@@ -529,7 +529,7 @@ def run_test(cfg: dict, status=None, force: bool = False) -> None:
         return
     device = torch.device("cuda")
     context = train.make_context(cfg)
-    frames = data.frames_of(context["manifest"], "test")
+    frames = context["test_frames"]
     n_groups = len(np.unique(context["group_index"][frames]))
     mult = multiplicities(n_groups, int(cfg["evaluate"]["bootstrap_draws"]), int(cfg["evaluate"]["bootstrap_seed"]))
     noisy = noisy_inputs(cfg, context["manifest"], frames)
