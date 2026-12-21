@@ -12,6 +12,7 @@ Exit codes: 0 done, 75 another run holds the lock, 3 stopped to ask Peyman (see 
 """
 
 import argparse
+import contextlib
 import os
 import sys
 import time
@@ -121,7 +122,9 @@ def main() -> int:
 
     if args.smoke and args.mode not in ("train", "thresholds", "test", "report", "all"):
         parser.error("--smoke applies to train, thresholds, test, report or all")
-    with core.run_lock(cfg):
+    # The smoke report only reads saved smoke outputs (no GPU, its own status file), so it may run beside training.
+    lock = contextlib.nullcontext() if args.smoke and args.mode == "report" else core.run_lock(cfg)
+    with lock:
         if args.smoke:
             cfg = smoke_config(cfg)
         status = core.Status(cfg).start()
@@ -131,8 +134,9 @@ def main() -> int:
                 raise core.StopAndAsk(f"Pinned environment check failed: {env}")
             core.write_json(runs / "environment.json", env)
             status.set(state="running", stage="check")
-            report = health(cfg, deep=args.mode == "check")
-            core.log(f"health ok: {report}")
+            if not (args.smoke and args.mode == "report"):
+                report = health(cfg, deep=args.mode == "check")
+                core.log(f"health ok: {report}")
             if args.mode == "check":
                 core.log(f"environment: {env}")
                 status.set(state="idle", stage=None)

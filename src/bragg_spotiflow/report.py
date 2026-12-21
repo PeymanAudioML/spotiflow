@@ -471,19 +471,23 @@ def write_report(cfg: dict, d: dict, figures: list[str], examples: list[str]) ->
         L += [f"## {title}", "", path.read_text().strip() if path.exists() else "_None recorded._", ""]
 
     # ---- Section 11: design, data, checks, limits ----
-    sp, lb, au, bd, be = d["split"], d["labels"], d["audit"], d["budget"], d["benchmark"]
+    sp, lb, au, bd = d["split"], d["labels"], d["audit"], d["budget"]
     L += ["## 11. Design, data and checks", "",
-          f"- Data: {au['crystals']} crystals, {au['files']} files, {au['eligible_frames']:,} eligible frames "
-          f"({len(au['excluded_frames'])} excluded: empty dataPots plane). Split by crystal group, seed "
-          f"{sp['seed']}: crystals {sp['crystals_per_split']}, eligible frames {sp['eligible_frames_per_split']}; "
+          f"- Data: {au['crystals']} crystals, {au['files']} files on disk. Excluded: {len(au['excluded_frames'])} "
+          f"frames with an empty dataPots plane, and {len(sp['excluded_crystals'])} crystal(s) by decision ("
+          + "; ".join(f"`{c[:8]}`: {v['reason']}" for c, v in sp["excluded_crystals"].items()) + "). Split by crystal "
+          f"group, seed {sp['seed']}: crystals in use {sp['crystals_in_use_per_split']}, eligible frames "
+          f"{sp['eligible_frames_per_split']}; "
           f"{sp['groups']} groups; split SHA-256 `{sp['split_sha256'][:16]}`.",
           f"- Labels: A7 (`{lb['a7']['last_change']}`), {lb['centres']:,} centres; identical to the earlier labels on "
           f"{lb['prior_labels_check']['frames']} frames at all three angles; legacy fixtures: "
           f"{lb['fixtures_check']['status']}.",
           f"- Training: AdamW, lr 1e-4 with cosine decay to 1e-6, weight decay 0.01, batch {bd['batch']}, "
-          f"{bd['epochs']} epochs ({be['updates_per_fit']:,} updates), {bd['precision']}, no augmentation, validation "
+          f"{bd['epochs']} epochs ({next(iter(d['done'].values()))['updates']:,} updates), {bd['precision']}, no "
+          "augmentation, validation "
           "every 5 epochs, checkpoint by maximum validation IR-AP.",
-          f"- Checks before training: {len(d['tests']['results'])} run, all passed = {d['tests']['passed']}.",
+          (f"- Checks before training: {len(d['tests']['results'])} run, all passed = {d['tests']['passed']}."
+           if d["tests"] else "- Checks before training: not available in this folder."),
           f"- Thresholds recomputed from stored validation candidates differ from the training-time validation IR-AP "
           f"by at most {d['thresholds']['max_abs_difference_to_training_validation_irap']:.2e}.",
           f"- Bootstrap: {d['summary']['bootstrap']['draws']} whole-group draws over "
