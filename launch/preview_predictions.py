@@ -137,7 +137,8 @@ def main() -> None:
                 ax[k].set_xlim(x0, x1); ax[k].set_ylim(x1, x0)
             ax[3].add_patch(Rectangle((lo, lo), hi - lo, hi - lo, fill=False, ec="white", lw=0.8))
             ax[3].text(6, 13, f"found {len(tp)}, false {len(fp)}, missed {int(missed.sum())}", color="white",
-                       fontsize=10, fontweight="bold", bbox={"facecolor": "black", "alpha": 0.65, "edgecolor": "none", "pad": 2.5})
+                       fontsize=10, fontweight="bold",
+                       bbox={"facecolor": "black", "alpha": 0.65, "edgecolor": "none", "pad": 2.5})
             ax[3].text(6, 250, f"strong found {summary[-1]['strong_found']}; weak found {summary[-1]['weak_found']}",
                        color="white", fontsize=9, bbox={"facecolor": "black", "alpha": 0.65, "edgecolor": "none",
                                                         "pad": 2.5})
