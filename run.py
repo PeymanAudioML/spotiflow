@@ -143,7 +143,7 @@ def main() -> int:
                 return 0
             stages = STAGES[STAGES.index("train"):] if args.smoke and args.mode == "all" else STAGES
             for name in (stages if args.mode == "all" else (args.mode,)):
-                status.set(state="running", stage=name)
+                status.set(state="running", stage=name, progress=None)
                 start = time.time()
                 core.log(f"stage {name}: start")
                 stage_function(name)(cfg, status, force=args.force and args.mode != "all")
