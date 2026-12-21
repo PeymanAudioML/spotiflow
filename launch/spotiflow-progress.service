@@ -1,0 +1,11 @@
+[Unit]
+Description=Spotiflow Bragg study: write PROGRESS.md and progress.png (read-only on the fits)
+RequiresMountsFor=/mnt/data
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/mnt/data/spotiflow_bragg
+Environment=MPLCONFIGDIR=/mnt/data/tmp/mpl TMPDIR=/mnt/data/tmp
+ExecStart=/home/ubuntu/micromamba/envs/spotiflow/bin/python launch/progress.py
+Nice=19
