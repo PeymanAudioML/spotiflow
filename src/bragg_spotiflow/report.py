@@ -326,7 +326,13 @@ def write_report(cfg: dict, d: dict, figures: list[str], examples: list[str]) ->
     init_rows = [[k, _ci(v["irap"], 3, True), _verdict(v["irap"])] for k, v in eff["initialization"].items()]
     dice_rows = [[k, _ci(v["irap"], 3, True), _ci(v["precision"], 3, True), _ci(v["recall"], 3, True),
                   _ci(v["fp_per_frame"], 1, True)] for k, v in eff["dice"].items()]
-    weak_best = max(means.items(), key=lambda kv: kv[1]["weak_recall"]["point"])
+    # Weak-reference recall is compared at a common false-positive budget: each fit's threshold capped at 50 FP per
+    # frame on validation. (At the F1 threshold a configuration can "win" weak recall simply by predicting more.)
+    def capped(c, field):
+        return float(np.mean([d["tables"][fit_name(c, s)]["test"]["operating"]["fp_cap"][field] for s in (0, 1)]))
+    cap = {c: {f: capped(c, f) for f in ("weak_recall", "recall", "wrecall", "precision", "fp_per_frame", "mae")}
+           for c in means}
+    weak_best = max(cap, key=lambda c: cap[c]["weak_recall"])
     by4 = {c: np.mean([d["tables"][fit_name(c, s)]["test"]["irap_by_angle"]["4"]["irap"] for s in (0, 1)])
            for c in means}
     best4 = max(by4, key=by4.get)
@@ -339,10 +345,11 @@ def write_report(cfg: dict, d: dict, figures: list[str], examples: list[str]) ->
                                                          for k, v in eff["dice"].items())
           + ". Precision and recall changes at each fit's own F1 threshold are in section 4."],
          ["3. Which configuration recovers weak and overlapping peaks, especially at 4 mrad?",
-          f"Highest weak-reference recall: {weak_best[0]} ({INIT[weak_best[0][0]]}, {LOSS[weak_best[0][1]]}), "
-          f"{_ci(weak_best[1]['weak_recall'])} at {_fmt(weak_best[1]['fp_per_frame']['point'], 1)} FP/frame and "
-          f"{_fmt(weak_best[1]['mae']['point'])} px mean error. Highest IR-AP at 4 mrad: {best4} "
-          f"({_fmt(by4[best4])}). Ranked first on validation (frozen before test): {first}."]]
+          f"At the threshold capped at 50 FP/frame on validation, the highest weak-reference recall is {weak_best} "
+          f"({INIT[weak_best[0]]}, {LOSS[weak_best[1]]}): {_fmt(cap[weak_best]['weak_recall'])} at "
+          f"{_fmt(cap[weak_best]['fp_per_frame'], 1)} FP/frame on test and {_fmt(cap[weak_best]['mae'])} px mean "
+          f"error. Highest IR-AP at 4 mrad: {best4} ({_fmt(by4[best4])}). Ranked first on validation (frozen before "
+          f"test): {first}. Section 6 has every configuration."]]
     L += _table(["Question", "Answer from the locked test set (mean of seeds 0 and 1, 95% interval)"], q)
     L += ["IR-AP is a ranking score (count precision integrated over strength-weighted recall). It is not the "
           "percentage of spots found. Intervals are conditional on these seeds and on 20 test crystal groups.", ""]
@@ -419,7 +426,13 @@ def write_report(cfg: dict, d: dict, figures: list[str], examples: list[str]) ->
     L += _table(["Config", "1 mrad", "2 mrad", "4 mrad"], [[c] + [_fmt(np.mean(
         [d["tables"][fit_name(c, s)]["test"]["irap_by_angle"][a]["irap"] for s in (0, 1)])) for a in ("1", "2", "4")]
         for c in sorted(means)])
-    L += ["### Why weak references are missed (bottom quartile, at the F1 threshold)", ""]
+    L += ["### At a common false-positive budget (threshold capped at 50 FP/frame on validation)", ""]
+    L += _table(["Config", "Weak recall", "Count recall", "Strength-weighted recall", "Precision",
+                 "FP/frame on test", "MAE px"],
+                [[c, _fmt(v["weak_recall"]), _fmt(v["recall"]), _fmt(v["wrecall"]), _fmt(v["precision"]),
+                  _fmt(v["fp_per_frame"], 1), _fmt(v["mae"])] for c, v in sorted(cap.items())])
+    L += ["Means of seeds 0 and 1, point values. The test FP/frame can exceed 50 because the cap was set on "
+          "validation.", "", "### Why weak references are missed (bottom quartile, at the F1 threshold)", ""]
     rows = []
     for c in sorted(means):
         for key in ("all", "4 mrad"):
