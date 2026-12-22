@@ -5,6 +5,8 @@
     python launch/preview_predictions.py [FIT] --select=0:100,0:200,5:200
                                                       # several figures: GROUP_INDEX:THICKNESS_A pairs, where
                                                       # GROUP_INDEX counts the sorted validation crystal groups
+    python launch/preview_predictions.py --compare    # also writes compare_<FIT>_update<N>_<crystal>_<T>A.png:
+                                                      # ground truth, predictions, and TP / FP / FN side by side
 
 Read-only on the fit: it loads the newest resume checkpoint (or ``best.pt`` of a finished fit) into its own copy of
 the model. It never reads the test split. The threshold is the one that maximizes count F1 on the whole validation
@@ -36,10 +38,64 @@ GAMMA = 0.6
 INIT = {"A": "general", "B": "synth_complex", "C": "random", "D": "fluo_live", "E": "hybiss"}
 
 
+def compare_figure(images, kept, out, title, subtitle) -> None:
+    """One row per frame: ground truth alone, predictions alone, then both compared as TP / FP / FN."""
+    box = {"facecolor": "black", "alpha": 0.7, "edgecolor": "none", "pad": 3}
+    fig, axes = plt.subplots(len(kept), 3, figsize=(24, 8.05 * len(kept) + 1.6), squeeze=False)
+    for i, (row, ref, cand, tp, fp, missed) in enumerate(kept):
+        ax = axes[i]
+        for axis in ax:
+            axis.imshow(images[i], cmap="gray", vmin=0, vmax=1)
+            axis.add_patch(Circle((128, 128), cache.beam_radius_px(row.alpha_mrad), fill=False, ec="white",
+                                  ls="--", lw=1.0))
+            axis.set_xlim(0, 256); axis.set_ylim(256, 0)
+            axis.set_xticks([]); axis.set_yticks([])
+        ax[0].set_ylabel(f"{row.alpha_mrad:g} mrad", fontsize=18)
+        ax[0].scatter(ref[:, 1], ref[:, 0], s=70, facecolors="none", edgecolors="#00d5ff", linewidths=1.1)
+        ax[0].text(5, 11, f"{len(ref)} ground-truth centres", color="#00d5ff", fontsize=14, fontweight="bold", bbox=box)
+        ax[1].scatter(cand["col"], cand["row"], s=70, marker="D", facecolors="none", edgecolors="#ffd400",
+                      linewidths=1.1)
+        ax[1].text(5, 11, f"{len(cand)} predicted centres", color="#ffd400", fontsize=14, fontweight="bold", bbox=box)
+        ax[2].scatter(ref[missed, 1], ref[missed, 0], s=70, marker="s", facecolors="none", edgecolors="#3fa7ff",
+                      linewidths=1.2)
+        ax[2].scatter(fp["col"], fp["row"], s=60, marker="x", color="red", linewidths=1.4)
+        ax[2].scatter(tp["col"], tp["row"], s=90, facecolors="none", edgecolors="lime", linewidths=1.3)
+        n_fn = int(missed.sum())
+        ax[2].text(5, 11, f"TP {len(tp)}   FP {len(fp)}   FN {n_fn}", color="white", fontsize=14, fontweight="bold",
+                   bbox=box)
+        ax[2].text(5, 246, f"recall {len(tp) / max(len(ref), 1):.2f} (TP / ground truth)   precision "
+                   f"{len(tp) / max(len(cand), 1):.2f} (TP / predictions)", color="white", fontsize=12, bbox=box)
+    for axis, name in zip(axes[0], ("A. Ground truth (A7 centres)", "B. Model predictions",
+                                    "C. Comparison: A against B")):
+        axis.set_title(name, fontsize=19, fontweight="bold", pad=12)
+    top = 1 - 0.25 / fig.get_figheight()
+    fig.suptitle(title, fontsize=19, y=top)
+    fig.text(0.5, top - 0.55 / fig.get_figheight(), subtitle, ha="center", va="top", fontsize=13)
+    handles = [Line2D([], [], marker="o", ls="", mfc="none", mec="#00d5ff", ms=11),
+               Line2D([], [], marker="D", ls="", mfc="none", mec="#ffd400", ms=10),
+               Line2D([], [], marker="o", ls="", mfc="none", mec="lime", ms=12),
+               Line2D([], [], marker="x", ls="", color="red", ms=10),
+               Line2D([], [], marker="s", ls="", mfc="none", mec="#3fa7ff", ms=10),
+               Line2D([], [], color="white", ls="--")]
+    legend = fig.legend(handles, ["ground-truth centre", "predicted centre",
+                                  "TP: prediction on a ground-truth centre (found)",
+                                  "FP: prediction with no ground-truth centre (false)",
+                                  "FN: ground-truth centre with no prediction (missed)",
+                                  "direct-beam exclusion"], loc="lower center", ncol=6, fontsize=13,
+                        facecolor="black", edgecolor="gray", bbox_to_anchor=(0.5, 0.15 / fig.get_figheight()))
+    for text in legend.get_texts():
+        text.set_color("white")
+    fig.tight_layout(rect=(0, 0.75 / fig.get_figheight(), 1, 1 - 1.3 / fig.get_figheight()))
+    with core.atomic_path(out) as tmp:
+        fig.savefig(tmp, dpi=80, format="png")
+    plt.close(fig)
+
+
 def main() -> None:
     cfg = core.load_config()
     runs = cfg["machine"]["runs"]
-    args = [a for a in sys.argv[1:] if not a.startswith("--select=")]
+    compare = "--compare" in sys.argv[1:]
+    args = [a for a in sys.argv[1:] if not a.startswith("--select=") and a != "--compare"]
     select = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--select=")]
     selection = [(int(g), float(t)) for g, t in (pair.split(":") for pair in ",".join(select).split(","))] \
         if select else [(0, 200.0)]
@@ -98,7 +154,7 @@ def main() -> None:
 
         lo, hi = 80, 176
         fig, axes = plt.subplots(3, 5, figsize=(24, 15.2))
-        summary = []
+        summary, kept = [], []
         for i, (frame, row) in enumerate(zip(frames, rows.itertuples())):
             ref = labels.frame_centres(centres, int(frame))
             a, b = np.searchsorted(pred["frame"], [frame, frame + 1])
@@ -113,6 +169,7 @@ def main() -> None:
             percentile[order] = (np.arange(len(ref)) + 0.5) / len(ref)
             strong, weak = percentile <= 0.10, percentile > 0.75
             found = ~missed
+            kept.append((row, ref, cand, tp, fp, missed))
             summary.append({"frame": int(frame), "alpha_mrad": float(row.alpha_mrad), "references": int(len(ref)),
                             "tp": int(len(tp)), "fp": int(len(fp)), "fn": int(missed.sum()),
                             "strong_found": f"{int(found[strong].sum())} of {int(strong.sum())}",
@@ -179,6 +236,16 @@ def main() -> None:
                                                    "crystal": crystal, "thickness_A": float(thickness),
                                                    "validation": {**point, **chosen}, "frames": summary})
         print(out)
+        if compare:
+            crystal_tag = f"_{crystal}_{thickness:g}A"
+            out = runs / "review" / f"compare_{name}_update{update}{crystal_tag}.png"
+            compare_figure(images, kept, out,
+                           f"Ground truth against model predictions: fit {name} ({INIT[config_id[0]]} start), {stage}, "
+                           f"after {update:,} of {total:,} updates ({100 * update / total:.0f}%)",
+                           f"Validation crystal {crystal}, thickness {thickness:g} Å. A prediction is kept when its "
+                           f"probability is at least {chosen['probability']:.2f}. A prediction within 2 px of a "
+                           "ground-truth centre is a match. Not a final result: training continues.")
+            print(out)
         print({"update": update, "val_irap": round(point["irap"], 4), **{k: round(v, 3) for k, v in chosen.items()}})
         for row in summary:
             print(row)
