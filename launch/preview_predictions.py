@@ -7,6 +7,9 @@
                                                       # GROUP_INDEX counts the sorted validation crystal groups
     python launch/preview_predictions.py --compare    # also writes compare_<FIT>_update<N>_<crystal>_<T>A.png:
                                                       # ground truth, predictions, and TP / FP / FN side by side
+    python launch/preview_predictions.py --compare --visible[=0.15]
+                                                      # DISPLAY ONLY: draw only the ground-truth centres that are
+                                                      # visible in the input; files get the suffix _visible
 
 Read-only on the fit: it loads the newest resume checkpoint (or ``best.pt`` of a finished fit) into its own copy of
 the model. It never reads the test split. The threshold is the one that maximizes count F1 on the whole validation
@@ -16,6 +19,12 @@ slows the running fit slightly and does not change its results.
 Each frame also carries the adapted Munshi et al. (2022) intensity-weighted accuracy (TP_int, FP_int, FN_int and
 the accuracy; definitions in ``reports/munshi_adaptation.md``). That metric has its own matching (0.05 1/A = 2.5 px,
 shortest pairs first), so its counts can differ slightly from the markers, which use the study's matcher (2 px).
+
+``--visible`` changes the drawing only, never a score. A ground-truth centre counts as visible when the picture
+(the model input on the plot's 0 to 1 grey scale) averages at least the given value (default 0.15) over the inner
+half of its nominal disk. Hidden centres, and the predictions matched to them, are not drawn; the counts written on
+the panels then refer to the visible centres. False detections, the adapted Munshi line and every number in the
+.json except its ``visible_only`` block still use all A7 centres.
 
 Output: ``<runs>/review/preview_<FIT>_update<N>.png`` and ``.json``; with ``--select`` the name also carries the
 crystal and thickness, ``preview_<FIT>_update<N>_<crystal>_<thickness>A.png``.
@@ -35,11 +44,23 @@ import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import Circle, Rectangle  # noqa: E402
 
-from bragg_spotiflow import cache, core, data, evaluate, labels, metrics, munshi_eval, train  # noqa: E402
+from bragg_spotiflow import cache, core, data, evaluate, labels, metrics, munshi, munshi_eval, train  # noqa: E402
 from bragg_spotiflow import model as model_mod  # noqa: E402
 
 GAMMA = 0.6
 INIT = {"A": "general", "B": "synth_complex", "C": "random", "D": "fluo_live", "E": "hybiss"}
+
+
+def visible_centres(image: np.ndarray, ref: np.ndarray, alpha_mrad: float, level: float) -> np.ndarray:
+    """Display rule: mean of the displayed image over the inner half of the nominal disk is at least ``level``."""
+    reach = max(1.5, 0.5 * munshi.disk_radius_px(alpha_mrad))
+    span = int(np.floor(reach))
+    dr, dc = np.mgrid[-span:span + 1, -span:span + 1]
+    inside = dr ** 2 + dc ** 2 <= reach ** 2
+    dr, dc = dr[inside], dc[inside]
+    rr = np.clip(np.rint(ref[:, 0]).astype(int)[:, None] + dr, 0, image.shape[0] - 1)
+    cc = np.clip(np.rint(ref[:, 1]).astype(int)[:, None] + dc, 0, image.shape[1] - 1)
+    return image[rr, cc].mean(axis=1) >= level
 
 
 def adapted_text(a: dict, short: bool = False) -> str:
@@ -53,7 +74,7 @@ def adapted_text(a: dict, short: bool = False) -> str:
             f"FN_int {f(a['fn_int'])})")
 
 
-def compare_figure(images, kept, out, title, subtitle, adapted) -> None:
+def compare_figure(images, kept, out, title, subtitle, adapted, hidden=None) -> None:
     """One row per frame: ground truth alone, predictions alone, then both compared as TP / FP / FN."""
     box = {"facecolor": "black", "alpha": 0.7, "edgecolor": "none", "pad": 3}
     fig, axes = plt.subplots(len(kept), 3, figsize=(24, 8.05 * len(kept) + 1.6), squeeze=False)
@@ -67,7 +88,8 @@ def compare_figure(images, kept, out, title, subtitle, adapted) -> None:
             axis.set_xticks([]); axis.set_yticks([])
         ax[0].set_ylabel(f"{row.alpha_mrad:g} mrad", fontsize=18)
         ax[0].scatter(ref[:, 1], ref[:, 0], s=70, facecolors="none", edgecolors="#00d5ff", linewidths=1.1)
-        ax[0].text(5, 11, f"{len(ref)} ground-truth centres", color="#00d5ff", fontsize=14, fontweight="bold", bbox=box)
+        what = "ground-truth centres" if hidden is None else f"visible ground-truth centres ({hidden[i]} hidden)"
+        ax[0].text(5, 11, f"{len(ref)} {what}", color="#00d5ff", fontsize=14, fontweight="bold", bbox=box)
         ax[1].scatter(cand["col"], cand["row"], s=70, marker="D", facecolors="none", edgecolors="#ffd400",
                       linewidths=1.1)
         ax[1].text(5, 11, f"{len(cand)} predicted centres", color="#ffd400", fontsize=14, fontweight="bold", bbox=box)
@@ -76,12 +98,14 @@ def compare_figure(images, kept, out, title, subtitle, adapted) -> None:
         ax[2].scatter(fp["col"], fp["row"], s=60, marker="x", color="red", linewidths=1.4)
         ax[2].scatter(tp["col"], tp["row"], s=90, facecolors="none", edgecolors="lime", linewidths=1.3)
         n_fn = int(missed.sum())
-        ax[2].text(5, 11, f"TP {len(tp)}   FP {len(fp)}   FN {n_fn}", color="white", fontsize=14, fontweight="bold",
-                   bbox=box)
+        ax[2].text(5, 11, f"TP {len(tp)}   FP {len(fp)}   FN {n_fn}" + ("" if hidden is None else "   (visible only)"),
+                   color="white", fontsize=14, fontweight="bold", bbox=box)
         ax[2].text(5, 246, f"recall {len(tp) / max(len(ref), 1):.2f} (TP / ground truth)   precision "
                    f"{len(tp) / max(len(cand), 1):.2f} (TP / predictions)", color="white", fontsize=12, bbox=box)
-        ax[2].text(5, 236, adapted_text(adapted[i]), color="#ffd400", fontsize=12, bbox=box)
-    for axis, name in zip(axes[0], ("A. Ground truth (A7 centres)", "B. Model predictions",
+        ax[2].text(5, 236, adapted_text(adapted[i]) + ("" if hidden is None else "  [all A7 centres]"),
+                   color="#ffd400", fontsize=12, bbox=box)
+    for axis, name in zip(axes[0], ("A. Ground truth (A7 centres)" if hidden is None else
+                                    "A. Ground truth (A7 centres visible in the input)", "B. Model predictions",
                                     "C. Comparison: A against B")):
         axis.set_title(name, fontsize=19, fontweight="bold", pad=12)
     top = 1 - 0.25 / fig.get_figheight()
@@ -111,7 +135,9 @@ def main() -> None:
     cfg = core.load_config()
     runs = cfg["machine"]["runs"]
     compare = "--compare" in sys.argv[1:]
-    args = [a for a in sys.argv[1:] if not a.startswith("--select=") and a != "--compare"]
+    shown = [a for a in sys.argv[1:] if a == "--visible" or a.startswith("--visible=")]
+    visible = (float(shown[-1].split("=", 1)[1]) if "=" in shown[-1] else 0.15) if shown else None
+    args = [a for a in sys.argv[1:] if not a.startswith("--select=") and a != "--compare" and a not in shown]
     select = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--select=")]
     selection = [(int(g), float(t)) for g, t in (pair.split(":") for pair in ",".join(select).split(","))] \
         if select else [(0, 200.0)]
@@ -169,8 +195,13 @@ def main() -> None:
         images = batch["img"][:, 0].cpu().numpy() ** GAMMA
 
         lo, hi = 80, 176
+        suffix = "" if visible is None else "_visible"
+        rule = "" if visible is None else (
+            f"\nDISPLAY ONLY: a ground-truth centre is drawn when the picture averages at least {visible:g} (grey "
+            "scale 0 to 1) over the inner half of its disk. Hidden centres and the predictions on them are not drawn. "
+            "Training and all scores still use every A7 centre.")
         fig, axes = plt.subplots(3, 5, figsize=(24, 15.2))
-        summary, kept = [], []
+        summary, kept, hidden_counts = [], [], []
         adapted = munshi_eval.frame_table(munshi_eval.frame_inputs(cfg, m, frames), m, centres, pred, frames,
                                           threshold)[["accuracy", "tp_int", "fp_int", "fn_int", "tp", "fp", "fn"]]
         adapted = [{k: (None if not np.isfinite(v) else float(v)) for k, v in row.items()}
@@ -189,18 +220,31 @@ def main() -> None:
             percentile[order] = (np.arange(len(ref)) + 0.5) / len(ref)
             strong, weak = percentile <= 0.10, percentile > 0.75
             found = ~missed
-            kept.append((row, ref, cand, tp, fp, missed))
             summary.append({"frame": int(frame), "alpha_mrad": float(row.alpha_mrad), "references": int(len(ref)),
                             "tp": int(len(tp)), "fp": int(len(fp)), "fn": int(missed.sum()),
                             "strong_found": f"{int(found[strong].sum())} of {int(strong.sum())}",
                             "weak_found": f"{int(found[weak].sum())} of {int(weak.sum())}",
                             "munshi_adapted": adapted[i]})
+            note = f"strong found {summary[-1]['strong_found']}; weak found {summary[-1]['weak_found']}"
+            if visible is not None:
+                # Display only: drop the centres that are not visible in the input, and the predictions matched to them.
+                see = visible_centres(images[i], ref, float(row.alpha_mrad), visible)
+                on_hidden = np.zeros(len(cand), bool)
+                on_hidden[index >= 0] = ~see[index[index >= 0]]
+                hidden_counts.append(int((~see).sum()))
+                tp, cand, ref, missed = cand[(index >= 0) & ~on_hidden], cand[~on_hidden], ref[see], missed[see]
+                summary[-1]["visible_only"] = {"level": visible, "references": int(len(ref)),
+                                               "hidden": hidden_counts[-1], "tp": int(len(tp)),
+                                               "fn": int(missed.sum())}
+                note = f"visible centres only; {hidden_counts[-1]} hidden"
+            kept.append((row, ref, cand, tp, fp, missed))
             ax = axes[i]
             ax[0].imshow(images[i], cmap="gray", vmin=0, vmax=1)
             ax[0].set_ylabel(f"{row.alpha_mrad:g} mrad", fontsize=14)
             ax[1].imshow(images[i], cmap="gray", vmin=0, vmax=1)
             ax[1].scatter(ref[:, 1], ref[:, 0], s=12, facecolors="none", edgecolors="#00d5ff", linewidths=0.5)
-            ax[1].text(6, 13, f"{len(ref)} ground-truth centres", color="white", fontsize=10, fontweight="bold",
+            ax[1].text(6, 13, f"{len(ref)} {'visible ' if visible is not None else ''}ground-truth centres",
+                       color="white", fontsize=10, fontweight="bold",
                        bbox={"facecolor": "black", "alpha": 0.65, "edgecolor": "none", "pad": 2.5})
             ax[2].imshow(prob[i], cmap="viridis", vmin=0, vmax=1)
             for k, (x0, x1) in ((3, (0, 256)), (4, (lo, hi))):
@@ -217,8 +261,7 @@ def main() -> None:
             ax[3].text(6, 13, f"found {len(tp)}, false {len(fp)}, missed {int(missed.sum())}", color="white",
                        fontsize=10, fontweight="bold",
                        bbox={"facecolor": "black", "alpha": 0.65, "edgecolor": "none", "pad": 2.5})
-            ax[3].text(6, 250, f"strong found {summary[-1]['strong_found']}; weak found {summary[-1]['weak_found']}",
-                       color="white", fontsize=9, bbox={"facecolor": "black", "alpha": 0.65, "edgecolor": "none",
+            ax[3].text(6, 250, note, color="white", fontsize=9, bbox={"facecolor": "black", "alpha": 0.65, "edgecolor": "none",
                                                         "pad": 2.5})
             ax[3].text(6, 238, adapted_text(adapted[i], short=True), color="#ffd400", fontsize=7,
                        bbox={"facecolor": "black", "alpha": 0.65, "edgecolor": "none", "pad": 2.5})
@@ -237,7 +280,7 @@ def main() -> None:
                  f"{chosen['val_precision']:.2f}, recall {chosen['val_recall']:.2f}, "
                  f"{chosen['val_fp_per_frame']:.0f} false detections per frame. Not a final result: the test set is "
                  "closed and training continues. Yellow line: adapted Munshi et al. accuracy of the frame (own "
-                 "matching, 2.5 px).", ha="center", va="top", fontsize=11)
+                 "matching, 2.5 px)." + rule, ha="center", va="top", fontsize=11)
         handles = [Line2D([], [], marker="o", ls="", mfc="none", mec="lime", ms=9),
                    Line2D([], [], marker="x", ls="", color="red", ms=8),
                    Line2D([], [], marker="s", ls="", mfc="none", mec="#3fa7ff", ms=7),
@@ -251,7 +294,7 @@ def main() -> None:
         for text in legend.get_texts():
             text.set_color("white")
         fig.tight_layout(rect=(0, 0.035, 1, 0.935))
-        tag = "" if default else f"_{crystal}_{thickness:g}A"
+        tag = ("" if default else f"_{crystal}_{thickness:g}A") + suffix
         out = runs / "review" / f"preview_{name}_update{update}{tag}.png"
         with core.atomic_path(out) as tmp:
             fig.savefig(tmp, dpi=90, format="png")
@@ -261,7 +304,7 @@ def main() -> None:
                                                    "validation": {**point, **chosen}, "frames": summary})
         print(out)
         if compare:
-            crystal_tag = f"_{crystal}_{thickness:g}A"
+            crystal_tag = f"_{crystal}_{thickness:g}A{suffix}"
             out = runs / "review" / f"compare_{name}_update{update}{crystal_tag}.png"
             compare_figure(images, kept, out,
                            f"Ground truth against model predictions: fit {name} ({INIT[config_id[0]]} start), {stage}, "
@@ -271,7 +314,8 @@ def main() -> None:
                            "ground-truth centre is a match. Not a final result: training continues.\nYellow "
                            "line: adapted Munshi et al. (2022) intensity-weighted accuracy of the frame (predicted "
                            "intensity = background-subtracted disk sum in dataMeas, reference intensity = A7 I_G "
-                           "in dataPots; its own matching, 0.05 1/Å = 2.5 px).", adapted)
+                           "in dataPots; its own matching, 0.05 1/Å = 2.5 px)." + rule, adapted,
+                           hidden_counts if visible is not None else None)
             print(out)
         print({"update": update, "val_irap": round(point["irap"], 4), **{k: round(v, 3) for k, v in chosen.items()}})
         for row in summary:
