@@ -557,6 +557,15 @@ def write_notebook(cfg: dict, report_dir) -> None:
         ("markdown", "## Examples (frames chosen before scoring)"),
         ("code", "for path in sorted((RUNS / 'report' / 'figures').glob('example_*.png')):\n    "
                  "display(Image(str(path)))"),
+        ("markdown", "## Intensity-weighted accuracy (adaptation of Munshi et al. 2022)\n\nAn addition to the plan; "
+                     "definitions and limits are in section 13 of `REPORT.md`."),
+        ("code", "path = RUNS / 'results' / 'munshi' / 'summary.json'\nif path.exists():\n    try:\n        "
+                 "m = json.loads(path.read_text())\n        which = 'test' if 'test' in m['sets'] else "
+                 "next(iter(m['sets']))\n        display(pd.DataFrame({c: {k: v['point'] for k, v in e['f1'].items()} "
+                 "for c, e in m['sets'][which]['configurations'].items()}).T)\n        figure = RUNS / 'report' / "
+                 "'figures' / 'munshi.png'\n        if figure.exists():\n            display(Image(str(figure)))\n"
+                 "    except Exception as error:\n        print('not available:', error)\nelse:\n    "
+                 "print('not computed')"),
     ]
     nb = nbformat.v4.new_notebook()
     nb.cells = [nbformat.v4.new_markdown_cell(src) if kind == "markdown" else nbformat.v4.new_code_cell(src)
@@ -594,6 +603,20 @@ def run(cfg: dict, status=None, force: bool = False) -> None:
             figures.append(f"{name}.png")
         examples = figure_examples(cfg, d, context, fig_dir)
     text = write_report(cfg, d, figures, examples)
+    if complete:
+        # Addition of 22 December 2026 (adapted Munshi et al. accuracy). It reads saved candidates and frozen
+        # thresholds only, and a failure here must never stop the planned report.
+        try:
+            from . import munshi_eval
+            lines, added = munshi_eval.build(cfg, fig_dir, 13, status, colors=COLORS, labels={
+                c: f"{INIT[c[0]]}, {LOSS[c[1]]}" for c in sorted({c for c, _ in d["fits"]})})
+            figures += added
+        except Exception as error:
+            core.log(f"report: the adapted Munshi section failed and was left out: {type(error).__name__}: {error}")
+            lines = ["## 13. Intensity-weighted accuracy (adaptation of Munshi et al. 2022)", "",
+                     f"_Not available: the computation failed ({type(error).__name__}: {error}). The sections above "
+                     "are not affected. Rerun `python run.py report --force` after fixing it._", ""]
+        text = text.rstrip("\n") + "\n\n" + "\n".join(lines)
     core.write_text(report_dir / "REPORT.md", text)
     machine = {"complete": complete, "missing": d["missing"], "thresholds": d["thresholds"], "summary": d["summary"],
                "fits": {n: {"best": d["done"][n]["best"], "test": {k: v for k, v in d["tables"][n]["test"].items()

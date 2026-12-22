@@ -13,6 +13,10 @@ the model. It never reads the test split. The threshold is the one that maximize
 split for this checkpoint, the rule the study uses. It shares the GPU with training for about half a minute; this
 slows the running fit slightly and does not change its results.
 
+Each frame also carries the adapted Munshi et al. (2022) intensity-weighted accuracy (TP_int, FP_int, FN_int and
+the accuracy; definitions in ``reports/munshi_adaptation.md``). That metric has its own matching (0.05 1/A = 2.5 px,
+shortest pairs first), so its counts can differ slightly from the markers, which use the study's matcher (2 px).
+
 Output: ``<runs>/review/preview_<FIT>_update<N>.png`` and ``.json``; with ``--select`` the name also carries the
 crystal and thickness, ``preview_<FIT>_update<N>_<crystal>_<thickness>A.png``.
 """
@@ -31,14 +35,25 @@ import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.lines import Line2D  # noqa: E402
 from matplotlib.patches import Circle, Rectangle  # noqa: E402
 
-from bragg_spotiflow import cache, core, data, evaluate, labels, metrics, train  # noqa: E402
+from bragg_spotiflow import cache, core, data, evaluate, labels, metrics, munshi_eval, train  # noqa: E402
 from bragg_spotiflow import model as model_mod  # noqa: E402
 
 GAMMA = 0.6
 INIT = {"A": "general", "B": "synth_complex", "C": "random", "D": "fluo_live", "E": "hybiss"}
 
 
-def compare_figure(images, kept, out, title, subtitle) -> None:
+def adapted_text(a: dict, short: bool = False) -> str:
+    """One caption line with the adapted Munshi values of a frame."""
+    def f(x):
+        return "undefined" if x is None or not np.isfinite(x) else f"{x:.2f}"
+    if short:
+        return (f"Munshi-adapted acc. {f(a['accuracy'])} (TP_int {f(a['tp_int'])}, FP_int {f(a['fp_int'])}, "
+                f"FN_int {f(a['fn_int'])})")
+    return (f"Munshi-adapted accuracy {f(a['accuracy'])}  (TP_int {f(a['tp_int'])}, FP_int {f(a['fp_int'])}, "
+            f"FN_int {f(a['fn_int'])})")
+
+
+def compare_figure(images, kept, out, title, subtitle, adapted) -> None:
     """One row per frame: ground truth alone, predictions alone, then both compared as TP / FP / FN."""
     box = {"facecolor": "black", "alpha": 0.7, "edgecolor": "none", "pad": 3}
     fig, axes = plt.subplots(len(kept), 3, figsize=(24, 8.05 * len(kept) + 1.6), squeeze=False)
@@ -65,6 +80,7 @@ def compare_figure(images, kept, out, title, subtitle) -> None:
                    bbox=box)
         ax[2].text(5, 246, f"recall {len(tp) / max(len(ref), 1):.2f} (TP / ground truth)   precision "
                    f"{len(tp) / max(len(cand), 1):.2f} (TP / predictions)", color="white", fontsize=12, bbox=box)
+        ax[2].text(5, 236, adapted_text(adapted[i]), color="#ffd400", fontsize=12, bbox=box)
     for axis, name in zip(axes[0], ("A. Ground truth (A7 centres)", "B. Model predictions",
                                     "C. Comparison: A against B")):
         axis.set_title(name, fontsize=19, fontweight="bold", pad=12)
@@ -155,6 +171,10 @@ def main() -> None:
         lo, hi = 80, 176
         fig, axes = plt.subplots(3, 5, figsize=(24, 15.2))
         summary, kept = [], []
+        adapted = munshi_eval.frame_table(munshi_eval.frame_inputs(cfg, m, frames), m, centres, pred, frames,
+                                          threshold)[["accuracy", "tp_int", "fp_int", "fn_int", "tp", "fp", "fn"]]
+        adapted = [{k: (None if not np.isfinite(v) else float(v)) for k, v in row.items()}
+                   for row in adapted.to_dict("records")]
         for i, (frame, row) in enumerate(zip(frames, rows.itertuples())):
             ref = labels.frame_centres(centres, int(frame))
             a, b = np.searchsorted(pred["frame"], [frame, frame + 1])
@@ -173,7 +193,8 @@ def main() -> None:
             summary.append({"frame": int(frame), "alpha_mrad": float(row.alpha_mrad), "references": int(len(ref)),
                             "tp": int(len(tp)), "fp": int(len(fp)), "fn": int(missed.sum()),
                             "strong_found": f"{int(found[strong].sum())} of {int(strong.sum())}",
-                            "weak_found": f"{int(found[weak].sum())} of {int(weak.sum())}"})
+                            "weak_found": f"{int(found[weak].sum())} of {int(weak.sum())}",
+                            "munshi_adapted": adapted[i]})
             ax = axes[i]
             ax[0].imshow(images[i], cmap="gray", vmin=0, vmax=1)
             ax[0].set_ylabel(f"{row.alpha_mrad:g} mrad", fontsize=14)
@@ -199,6 +220,8 @@ def main() -> None:
             ax[3].text(6, 250, f"strong found {summary[-1]['strong_found']}; weak found {summary[-1]['weak_found']}",
                        color="white", fontsize=9, bbox={"facecolor": "black", "alpha": 0.65, "edgecolor": "none",
                                                         "pad": 2.5})
+            ax[3].text(6, 238, adapted_text(adapted[i], short=True), color="#ffd400", fontsize=7,
+                       bbox={"facecolor": "black", "alpha": 0.65, "edgecolor": "none", "pad": 2.5})
             for axis in ax:
                 axis.set_xticks([]); axis.set_yticks([])
         for axis, title in zip(axes[0], ("1. Input (what the model sees)", "2. Ground truth (A7 centres)",
@@ -213,7 +236,8 @@ def main() -> None:
                  f"this checkpoint.\nWhole validation split at this point: IR-AP {point['irap']:.3f}, precision "
                  f"{chosen['val_precision']:.2f}, recall {chosen['val_recall']:.2f}, "
                  f"{chosen['val_fp_per_frame']:.0f} false detections per frame. Not a final result: the test set is "
-                 "closed and training continues.", ha="center", va="top", fontsize=11)
+                 "closed and training continues. Yellow line: adapted Munshi et al. accuracy of the frame (own "
+                 "matching, 2.5 px).", ha="center", va="top", fontsize=11)
         handles = [Line2D([], [], marker="o", ls="", mfc="none", mec="lime", ms=9),
                    Line2D([], [], marker="x", ls="", color="red", ms=8),
                    Line2D([], [], marker="s", ls="", mfc="none", mec="#3fa7ff", ms=7),
@@ -244,7 +268,10 @@ def main() -> None:
                            f"after {update:,} of {total:,} updates ({100 * update / total:.0f}%)",
                            f"Validation crystal {crystal}, thickness {thickness:g} Å. A prediction is kept when its "
                            f"probability is at least {chosen['probability']:.2f}. A prediction within 2 px of a "
-                           "ground-truth centre is a match. Not a final result: training continues.")
+                           "ground-truth centre is a match. Not a final result: training continues.\nYellow "
+                           "line: adapted Munshi et al. (2022) intensity-weighted accuracy of the frame (predicted "
+                           "intensity = background-subtracted disk sum in dataMeas, reference intensity = A7 I_G "
+                           "in dataPots; its own matching, 0.05 1/Å = 2.5 px).", adapted)
             print(out)
         print({"update": update, "val_irap": round(point["irap"], 4), **{k: round(v, 3) for k, v in chosen.items()}})
         for row in summary:

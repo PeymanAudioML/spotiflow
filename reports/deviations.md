@@ -43,6 +43,17 @@ Maintained by hand; the full record with dates is `AGENT_LOG.md` in the run fold
 - **Inference precision:** float32 for every fit, whatever the training precision.
 - **Thresholds on logits**, chosen on validation; "FP per frame" counts all eligible frames.
 
+**Additions after the plan was fixed**
+
+- **Intensity-weighted accuracy, adapted from Munshi et al. (2022)** (Peyman, 22 December 2026, while the fits were
+  training). An extra reported number: section 13 of the report, `figures/munshi.png`, `results/munshi/`. It is
+  computed from the saved candidates at the thresholds frozen on validation and changes no training, decoding,
+  matching or threshold setting and no planned table or figure. Predicted intensity: background-subtracted
+  integrated disk intensity in linear `dataMeas` (radial 10th-percentile background); reference intensity: A7 `I_G`
+  in `dataPots`; the metric's own matching, 0.05 Å⁻¹ = 2.5 px, shortest pairs first. A7's point estimator was
+  checked and rejected for predictions (it returns zero for a 4 mrad disk). The estimator was chosen on validation
+  frames only. Definitions, evidence and limits: `reports/munshi_adaptation.md`.
+
 **Checks not run**
 
 - Legacy A7 fixtures P46204 and P37236: the files are on Perlmutter only.
