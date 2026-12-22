@@ -10,6 +10,8 @@
     python launch/preview_predictions.py --compare --visible[=0.15]
                                                       # DISPLAY ONLY: draw only the ground-truth centres that are
                                                       # visible in the input; files get the suffix _visible
+    python launch/preview_predictions.py --best       # use best.pt (best validation IR-AP so far) of a fit that
+                                                      # is still training, instead of its newest checkpoint
 
 Read-only on the fit: it loads the newest resume checkpoint (or ``best.pt`` of a finished fit) into its own copy of
 the model. It never reads the test split. The threshold is the one that maximizes count F1 on the whole validation
@@ -137,7 +139,9 @@ def main() -> None:
     compare = "--compare" in sys.argv[1:]
     shown = [a for a in sys.argv[1:] if a == "--visible" or a.startswith("--visible=")]
     visible = (float(shown[-1].split("=", 1)[1]) if "=" in shown[-1] else 0.15) if shown else None
-    args = [a for a in sys.argv[1:] if not a.startswith("--select=") and a != "--compare" and a not in shown]
+    use_best = "--best" in sys.argv[1:]
+    args = [a for a in sys.argv[1:] if not a.startswith("--select=") and a not in ("--compare", "--best")
+            and a not in shown]
     select = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--select=")]
     selection = [(int(g), float(t)) for g, t in (pair.split(":") for pair in ",".join(select).split(","))] \
         if select else [(0, 200.0)]
@@ -146,10 +150,12 @@ def main() -> None:
     folder = runs / "fits" / name
     device = torch.device("cuda")
     net = model_mod.build_model(config_id, int(seed))
-    if (folder / "done.json").exists():
+    if (folder / "done.json").exists() or use_best:
         best = torch.load(folder / "best.pt", map_location="cpu", weights_only=False)
         net.load_state_dict(best["model"])
         update, stage = best["update"], f"best checkpoint (epoch {best['epoch']})"
+        if not (folder / "done.json").exists():
+            stage = f"best checkpoint so far (epoch {best['epoch']}), fit still training"
     else:
         checkpoint = train.load_checkpoint(folder)
         net.load_state_dict(checkpoint["model"])
