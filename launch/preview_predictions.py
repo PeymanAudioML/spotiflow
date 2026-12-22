@@ -12,6 +12,9 @@
                                                       # visible in the input; files get the suffix _visible
     python launch/preview_predictions.py --best       # use best.pt (best validation IR-AP so far) of a fit that
                                                       # is still training, instead of its newest checkpoint
+    python launch/preview_predictions.py --intensity  # DISPLAY ONLY: also writes intensity_<FIT>_update<N>_<crystal>
+                                                      # _<T>A.png, where the area of every marker is the peak's share
+                                                      # of the frame's intensity (adapted Munshi definitions)
 
 Read-only on the fit: it loads the newest resume checkpoint (or ``best.pt`` of a finished fit) into its own copy of
 the model. It never reads the test split. The threshold is the one that maximizes count F1 on the whole validation
@@ -27,6 +30,12 @@ shortest pairs first), so its counts can differ slightly from the markers, which
 half of its nominal disk. Hidden centres, and the predictions matched to them, are not drawn; the counts written on
 the panels then refer to the visible centres. False detections, the adapted Munshi line and every number in the
 .json except its ``visible_only`` block still use all A7 centres.
+
+``--intensity`` draws one more figure and changes no score. Ground-truth markers are sized by ``I_G / G`` (A7 strength
+in dataPots over the frame's sum), prediction markers by the background-subtracted disk sum in dataMeas over the
+frame's sum ``P``. Its TP / FP / FN come from the adapted Munshi matching (2.5 px, shortest pairs first), so the
+picture and its TP_int, FP_int and FN_int agree. With ``--visible`` the hidden centres and the predictions matched to
+them are not drawn there either; the shares and the four values still use all A7 centres.
 
 Output: ``<runs>/review/preview_<FIT>_update<N>.png`` and ``.json``; with ``--select`` the name also carries the
 crystal and thickness, ``preview_<FIT>_update<N>_<crystal>_<thickness>A.png``.
@@ -133,6 +142,84 @@ def compare_figure(images, kept, out, title, subtitle, adapted, hidden=None) -> 
     plt.close(fig)
 
 
+AREA_PER_SHARE, AREA_MIN = 6000.0, 8.0
+
+
+def share_area(share: np.ndarray) -> np.ndarray:
+    """Marker area in points squared: proportional to the intensity share, with a floor so every marker shows."""
+    return np.maximum(AREA_PER_SHARE * np.asarray(share, np.float64), AREA_MIN)
+
+
+def intensity_figure(images, items, out, title, subtitle, adapted, hidden=None) -> None:
+    """One row per frame, marker area = share of the frame's intensity: ground truth, predictions, TP / FP / FN.
+
+    ``items``: per frame ``(row, ref_rc, ref_share, cand_rc, cand_share, matched, missed)`` after any display filter;
+    ``matched`` flags the predictions with a ground-truth centre and ``missed`` the centres without a prediction.
+    """
+    box = {"facecolor": "black", "alpha": 0.7, "edgecolor": "none", "pad": 3}
+    fig, axes = plt.subplots(len(items), 3, figsize=(24, 8.05 * len(items) + 1.6), squeeze=False)
+    for i, (row, ref, ref_share, cand, cand_share, matched, missed) in enumerate(items):
+        ax = axes[i]
+        for axis in ax:
+            axis.imshow(images[i], cmap="gray", vmin=0, vmax=1)
+            axis.add_patch(Circle((128, 128), cache.beam_radius_px(row.alpha_mrad), fill=False, ec="white",
+                                  ls="--", lw=1.0))
+            axis.set_xlim(0, 256); axis.set_ylim(256, 0)
+            axis.set_xticks([]); axis.set_yticks([])
+        ax[0].set_ylabel(f"{row.alpha_mrad:g} mrad", fontsize=18)
+        ax[0].scatter(ref[:, 1], ref[:, 0], s=share_area(ref_share), facecolors="none", edgecolors="#00d5ff",
+                      linewidths=1.1)
+        what = "ground-truth centres" if hidden is None else f"visible ground-truth centres ({hidden[i]} hidden)"
+        ax[0].text(5, 11, f"{len(ref)} {what}", color="#00d5ff", fontsize=14, fontweight="bold", bbox=box)
+        ax[0].text(5, 246, f"drawn centres carry {100 * ref_share.sum():.0f}% of the reference intensity",
+                   color="white", fontsize=12, bbox=box)
+        ax[1].scatter(cand[:, 1], cand[:, 0], s=share_area(cand_share), marker="D", facecolors="none",
+                      edgecolors="#ffd400", linewidths=1.1)
+        ax[1].text(5, 11, f"{len(cand)} predicted centres", color="#ffd400", fontsize=14, fontweight="bold", bbox=box)
+        ax[1].text(5, 246, f"drawn predictions carry {100 * cand_share.sum():.0f}% of the predicted intensity",
+                   color="white", fontsize=12, bbox=box)
+        ax[2].scatter(ref[missed, 1], ref[missed, 0], s=share_area(ref_share[missed]), marker="s", facecolors="none",
+                      edgecolors="#3fa7ff", linewidths=1.2)
+        ax[2].scatter(cand[~matched, 1], cand[~matched, 0], s=share_area(cand_share[~matched]), marker="x",
+                      color="red", linewidths=1.4)
+        ax[2].scatter(cand[matched, 1], cand[matched, 0], s=share_area(cand_share[matched]), facecolors="none",
+                      edgecolors="lime", linewidths=1.3)
+        ax[2].text(5, 11, f"TP {int(matched.sum())}   FP {int((~matched).sum())}   FN {int(missed.sum())}"
+                   + ("" if hidden is None else "   (visible only)"), color="white", fontsize=14, fontweight="bold",
+                   bbox=box)
+        ax[2].text(5, 246, f"drawn: TP {100 * cand_share[matched].sum():.1f}% and FP "
+                   f"{100 * cand_share[~matched].sum():.1f}% of predicted intensity, FN "
+                   f"{100 * ref_share[missed].sum():.1f}% of reference intensity", color="white", fontsize=12, bbox=box)
+        ax[2].text(5, 236, adapted_text(adapted[i]) + ("" if hidden is None else "  [all A7 centres]"),
+                   color="#ffd400", fontsize=12, bbox=box)
+    for axis, name in zip(axes[0], ("A. Ground truth, sized by intensity" if hidden is None else
+                                    "A. Visible ground truth, sized by intensity",
+                                    "B. Predictions, sized by intensity", "C. TP / FP / FN, sized by intensity")):
+        axis.set_title(name, fontsize=19, fontweight="bold", pad=12)
+    top = 1 - 0.25 / fig.get_figheight()
+    fig.suptitle(title, fontsize=19, y=top)
+    fig.text(0.5, top - 0.55 / fig.get_figheight(), subtitle, ha="center", va="top", fontsize=13)
+    size = lambda share: float(np.sqrt(share_area(share)))  # noqa: E731
+    handles = [Line2D([], [], marker="o", ls="", mfc="none", mec="#00d5ff", ms=11),
+               Line2D([], [], marker="D", ls="", mfc="none", mec="#ffd400", ms=10),
+               Line2D([], [], marker="o", ls="", mfc="none", mec="lime", ms=12),
+               Line2D([], [], marker="x", ls="", color="red", ms=10),
+               Line2D([], [], marker="s", ls="", mfc="none", mec="#3fa7ff", ms=10),
+               Line2D([], [], marker="o", ls="", mfc="none", mec="white", ms=size(0.001)),
+               Line2D([], [], marker="o", ls="", mfc="none", mec="white", ms=size(0.01)),
+               Line2D([], [], marker="o", ls="", mfc="none", mec="white", ms=size(0.05))]
+    legend = fig.legend(handles, ["ground-truth centre", "predicted centre", "TP (found)", "FP (false)",
+                                  "FN (missed)", "0.13% of the frame's intensity or less", "1%", "5%"],
+                        loc="lower center", ncol=8, fontsize=13, facecolor="black", edgecolor="gray",
+                        bbox_to_anchor=(0.5, 0.15 / fig.get_figheight()))
+    for text in legend.get_texts():
+        text.set_color("white")
+    fig.tight_layout(rect=(0, 0.75 / fig.get_figheight(), 1, 1 - 1.3 / fig.get_figheight()))
+    with core.atomic_path(out) as tmp:
+        fig.savefig(tmp, dpi=80, format="png")
+    plt.close(fig)
+
+
 def main() -> None:
     cfg = core.load_config()
     runs = cfg["machine"]["runs"]
@@ -140,8 +227,9 @@ def main() -> None:
     shown = [a for a in sys.argv[1:] if a == "--visible" or a.startswith("--visible=")]
     visible = (float(shown[-1].split("=", 1)[1]) if "=" in shown[-1] else 0.15) if shown else None
     use_best = "--best" in sys.argv[1:]
-    args = [a for a in sys.argv[1:] if not a.startswith("--select=") and a not in ("--compare", "--best")
-            and a not in shown]
+    by_intensity = "--intensity" in sys.argv[1:]
+    args = [a for a in sys.argv[1:] if not a.startswith("--select=")
+            and a not in ("--compare", "--best", "--intensity") and a not in shown]
     select = [a.split("=", 1)[1] for a in sys.argv[1:] if a.startswith("--select=")]
     selection = [(int(g), float(t)) for g, t in (pair.split(":") for pair in ",".join(select).split(","))] \
         if select else [(0, 200.0)]
@@ -207,8 +295,9 @@ def main() -> None:
             "scale 0 to 1) over the inner half of its disk. Hidden centres and the predictions on them are not drawn. "
             "Training and all scores still use every A7 centre.")
         fig, axes = plt.subplots(3, 5, figsize=(24, 15.2))
-        summary, kept, hidden_counts = [], [], []
-        adapted = munshi_eval.frame_table(munshi_eval.frame_inputs(cfg, m, frames), m, centres, pred, frames,
+        summary, kept, hidden_counts, sized = [], [], [], []
+        inputs = munshi_eval.frame_inputs(cfg, m, frames)
+        adapted = munshi_eval.frame_table(inputs, m, centres, pred, frames,
                                           threshold)[["accuracy", "tp_int", "fp_int", "fn_int", "tp", "fp", "fn"]]
         adapted = [{k: (None if not np.isfinite(v) else float(v)) for k, v in row.items()}
                    for row in adapted.to_dict("records")]
@@ -232,6 +321,24 @@ def main() -> None:
                             "weak_found": f"{int(found[weak].sum())} of {int(weak.sum())}",
                             "munshi_adapted": adapted[i]})
             note = f"strong found {summary[-1]['strong_found']}; weak found {summary[-1]['weak_found']}"
+            if by_intensity:
+                # Same inputs and matching as munshi_eval.frame_table, kept per peak for the drawing.
+                item = inputs[int(frame)]
+                cand_rc = np.column_stack([cand["row"], cand["col"]]).astype(np.float64)
+                disk = munshi.disk_intensity(item["residual"], cand["row"], cand["col"], item["radius"])
+                pair = munshi.match_by_distance(munshi.to_reciprocal(cand_rc, item["q_row"], item["q_col"]),
+                                                munshi.to_reciprocal(ref[:, :2], item["q_row"], item["q_col"]),
+                                                munshi.THRESHOLD_INV_A)
+                lost = np.ones(len(ref), bool)
+                lost[pair[pair >= 0]] = False
+                cand_share = disk / disk.sum() if disk.sum() > 0 else np.zeros(len(disk))
+                ref_share = ref[:, 3] / ref[:, 3].sum() if ref[:, 3].sum() > 0 else np.zeros(len(ref))
+                keep_ref, keep_cand = np.ones(len(ref), bool), np.ones(len(cand), bool)
+                if visible is not None:
+                    keep_ref = visible_centres(images[i], ref, float(row.alpha_mrad), visible)
+                    keep_cand[pair >= 0] = keep_ref[pair[pair >= 0]]
+                sized.append((row, ref[keep_ref, :2], ref_share[keep_ref], cand_rc[keep_cand], cand_share[keep_cand],
+                              (pair >= 0)[keep_cand], lost[keep_ref]))
             if visible is not None:
                 # Display only: drop the centres that are not visible in the input, and the predictions matched to them.
                 see = visible_centres(images[i], ref, float(row.alpha_mrad), visible)
@@ -322,6 +429,19 @@ def main() -> None:
                            "intensity = background-subtracted disk sum in dataMeas, reference intensity = A7 I_G "
                            "in dataPots; its own matching, 0.05 1/Å = 2.5 px)." + rule, adapted,
                            hidden_counts if visible is not None else None)
+            print(out)
+        if by_intensity:
+            out = runs / "review" / f"intensity_{name}_update{update}_{crystal}_{thickness:g}A{suffix}.png"
+            intensity_figure(images, sized, out,
+                             f"Detections weighted by intensity: fit {name} ({INIT[config_id[0]]} start), {stage}, "
+                             f"after {update:,} of {total:,} updates ({100 * update / total:.0f}%)",
+                             f"Validation crystal {crystal}, thickness {thickness:g} Å. A prediction is kept when its "
+                             f"probability is at least {chosen['probability']:.2f}. Marker area = the peak's share of "
+                             "the frame's summed intensity (small markers = weak peaks). Not a final result.\n"
+                             "Ground truth: A7 I_G in dataPots over the frame's sum G. Predictions: background-"
+                             "subtracted disk sum in dataMeas over the frame's sum P. Matching: adapted Munshi et "
+                             "al. (2022), 0.05 1/Å = 2.5 px, shortest pairs first." + rule, adapted,
+                             hidden_counts if visible is not None else None)
             print(out)
         print({"update": update, "val_irap": round(point["irap"], 4), **{k: round(v, 3) for k, v in chosen.items()}})
         for row in summary:
