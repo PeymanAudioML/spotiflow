@@ -66,8 +66,14 @@ class FiLMSpotiflow(nn.Module):
         self.register_buffer("meta_mean", torch.zeros(()))
         self.register_buffer("meta_std", torch.ones(()))
         self.register_buffer("meta_fitted", torch.zeros((), dtype=torch.bool))
-        self._coefficients = None
-        self._hooks = [m.register_forward_hook(self._make_hook(i)) for i, m in enumerate(layers)]
+        # The coefficients of the next forward pass are placed on the conditioned layers themselves (attribute
+        # ``_film``) and read there by a hook that holds no reference to this wrapper. A deep copy of the wrapper is
+        # therefore independent: its layers carry its own coefficients. (Before 26 December 2026 the hooks were
+        # closures over the wrapper, and the hooks of a deep copy read the coefficients of the original object.)
+        self._layers = layers
+        for m in layers:
+            m._film = None
+            m.register_forward_hook(_film_hook)
 
     # ------------------------------------------------------------------------------------------ metadata
     @staticmethod
@@ -103,24 +109,23 @@ class FiLMSpotiflow(nn.Module):
 
     def set_alpha(self, alpha_mrad) -> None:
         """Give the convergence semi-angles (mrad) of the next batch, one per image."""
-        self._coefficients = self.coefficients(alpha_mrad)
+        self.set_coefficients(self.coefficients(alpha_mrad))
+
+    def set_coefficients(self, coefficients) -> None:
+        """Place ``(gamma, beta)`` per conditioned layer for exactly one forward pass (``set_alpha`` does this with the
+        coefficients of the metadata; diagnostics may pass others, for example zeros for the unmodulated backbone)."""
+        if len(coefficients) != len(self._layers):
+            raise ValueError(f"{len(coefficients)} coefficient pairs for {len(self._layers)} conditioned layers")
+        for layer, pair in zip(self._layers, coefficients):
+            layer._film = pair
 
     # ------------------------------------------------------------------------------------------ forward
-    def _make_hook(self, index: int):
-        def hook(module, inputs, output):
-            if self._coefficients is None:
-                raise RuntimeError("FiLM metadata is missing: call set_alpha(alpha_mrad) before the forward pass")
-            gamma, beta = self._coefficients[index]
-            if gamma.shape[0] != output.shape[0]:
-                raise ValueError(f"{gamma.shape[0]} metadata values for a batch of {output.shape[0]} images")
-            return output * (1.0 + gamma) + beta
-        return hook
-
     def forward(self, x: torch.Tensor) -> dict:
         try:
             return self.net(x)
         finally:
-            self._coefficients = None                        # never reuse the metadata of an earlier batch
+            for layer in self._layers:                       # never reuse the metadata of an earlier batch
+                layer._film = None
 
     @property
     def n_film_parameters(self) -> int:
@@ -129,6 +134,16 @@ class FiLMSpotiflow(nn.Module):
     def film_parameters(self):
         yield from self.encoder.parameters()
         yield from self.heads.parameters()
+
+
+def _film_hook(module, inputs, output):
+    """Forward hook of a conditioned BatchNorm layer: ``(1 + gamma) y + beta`` with the coefficients placed on the layer."""
+    if module._film is None:
+        raise RuntimeError("FiLM metadata is missing: call set_alpha(alpha_mrad) before the forward pass")
+    gamma, beta = module._film
+    if gamma.shape[0] != output.shape[0]:
+        raise ValueError(f"{gamma.shape[0]} metadata values for a batch of {output.shape[0]} images")
+    return output * (1.0 + gamma) + beta
 
 
 def shuffled_alpha(frames, angles=(1.0, 2.0, 4.0), seed: int = 20261225) -> list[float]:

@@ -233,3 +233,61 @@ def test_end_to_end_training_step_and_loss(wrapped):
     assert torch.isfinite(terms["loss"])
     assert wrapped.net._backbone.down_blocks[0][0].block[0].weight.grad is not None
     assert wrapped.heads[5].weight.grad is not None
+
+
+# ---------------------------------------------------------------------------------------------- independent copies
+def test_deep_copies_are_independent(plain, wrapped):
+    """A deep copy has its own hooks and coefficients (the defect found on 25 December 2026: the hooks of a copy read
+    the coefficients of the original object)."""
+    perturb_heads(wrapped)
+    x = images()
+    twin = copy.deepcopy(wrapped)
+    reference = run(wrapped, x, ANGLES)
+    same = run(twin, x, ANGLES)
+    assert torch.equal(reference["flow"], same["flow"]) and all(torch.equal(a, b) for a, b in zip(reference["heatmaps"], same["heatmaps"]))
+    # different metadata on the copy and on the original, interleaved: neither sees the other's coefficients
+    wrapped.set_alpha([1.0, 1.0, 1.0])
+    twin.set_alpha([4.0, 4.0, 4.0])
+    with torch.no_grad():
+        a, b = wrapped(x), twin(x)
+    assert torch.equal(a["flow"], run(wrapped, x, [1.0, 1.0, 1.0])["flow"])
+    assert torch.equal(b["flow"], run(twin, x, [4.0, 4.0, 4.0])["flow"])
+    assert not torch.equal(a["flow"], b["flow"])
+    # the copy's own heads decide its output: zeroed heads give the plain model, the original stays modulated
+    with torch.no_grad():
+        for head in twin.heads:
+            head.weight.zero_(), head.bias.zero_()
+        expected = plain(x)
+    assert torch.equal(run(twin, x, ANGLES)["flow"], expected["flow"])
+    assert torch.equal(run(wrapped, x, ANGLES)["flow"], reference["flow"])
+    # metadata given to the original does not serve the copy
+    wrapped.set_alpha(ANGLES)
+    with pytest.raises(RuntimeError, match="metadata is missing"):
+        twin(x)
+    with torch.no_grad():
+        wrapped(x)
+    # a copy is trainable on its own and leaves the original's parameters alone
+    twin.train()
+    before = [p.detach().clone() for p in wrapped.parameters()]
+    optimizer = torch.optim.SGD(twin.parameters(), lr=0.1)
+    loss_of(twin, x, ANGLES).backward()
+    optimizer.step()
+    assert all(torch.equal(p, q) for p, q in zip(wrapped.parameters(), before))
+    assert all(p.grad is None for p in wrapped.parameters())
+
+
+def test_set_coefficients_and_pickle(wrapped, tmp_path):
+    perturb_heads(wrapped)
+    x = images()
+    with torch.no_grad():
+        zeros = [(torch.zeros_like(g), torch.zeros_like(b)) for g, b in wrapped.coefficients(ANGLES)]
+        wrapped.set_coefficients(zeros)
+        off = wrapped(x)
+        with pytest.raises(RuntimeError, match="metadata is missing"):
+            wrapped(x)                                           # coefficients are used once
+        with pytest.raises(ValueError):
+            wrapped.set_coefficients(zeros[:3])
+    assert not torch.equal(off["flow"], run(wrapped, x, ANGLES)["flow"])
+    torch.save(wrapped, tmp_path / "whole.pt")                    # the hook is a module-level function, so the wrapper pickles
+    loaded = torch.load(tmp_path / "whole.pt", weights_only=False)
+    assert torch.equal(run(loaded, x, ANGLES)["flow"], run(wrapped, x, ANGLES)["flow"])
