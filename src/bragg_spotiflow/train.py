@@ -92,12 +92,16 @@ def predict(cfg: dict, net, frames: np.ndarray, dataset: data.FrameDataset, devi
     return np.concatenate(found), {k: v / max(n, 1) for k, v in sums.items()}
 
 
-def validate(cfg: dict, net, val_frames, dataset, group_index, n_groups, centres, device, loss_kwargs, beat) -> dict:
+def validate(cfg: dict, net, val_frames, dataset, group_index, n_groups, centres, device, loss_kwargs, beat,
+             unresolved=None) -> dict:
     start = time.time()
     pred, losses = predict(cfg, net, val_frames, dataset, device, beat=beat, with_loss=loss_kwargs)
     scored = metrics.score(pred, val_frames, group_index[val_frames], n_groups, centres,
-                           radius=float(cfg["decode"]["match_radius_px"]))
+                           radius=float(cfg["decode"]["match_radius_px"]), unresolved=unresolved)
     out = metrics.point_scores(scored)
+    if unresolved is not None:                           # A8: three-class scoring
+        out |= {"ignored_per_frame": float(scored.ignored_per_frame.mean()), "unresolved_per_frame": float(scored.unresolved_per_frame.mean()),
+                "duplicates_per_frame": float(scored.duplicate.sum() / max(1, len(val_frames))), "scoring": "a8"}
     out |= {f"loss_{k}": v for k, v in losses.items()}
     out["seconds"] = time.time() - start
     return out
@@ -278,7 +282,7 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                 epoch_done = state["update"] // per_epoch
                 if at_epoch_end and (epoch_done % validate_every == 0 or state["update"] == total):
                     result = validate(cfg, net, val_frames, dataset, context["group_index"], context["n_groups"],
-                                      centres, device, loss_kwargs, beat)
+                                      centres, device, loss_kwargs, beat, unresolved=context.get("unresolved"))
                     result |= {"epoch": epoch_done, "update": state["update"]}
                     state["history"]["val"].append(result)
                     if result["irap"] > state["best"]["irap"]:      # ties keep the earlier epoch
@@ -294,6 +298,10 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                                    best_val_irap=f"{state['best']['irap']:.4f} (epoch {state['best']['epoch']})")
                     tick = time.time()
                     checkpoint_now()
+                    if cfg.get("keep_validation_checkpoints"):      # a hard link per validated epoch (A8 study)
+                        kept = folder / f"epoch_{epoch_done:02d}.pt"
+                        if not kept.exists():
+                            os.link(folder / f"resume_{state['update']:07d}.pt", kept)
                     last_save = time.time()
                 elif time.time() - last_save > 60.0 * float(t["checkpoint_minutes"]):
                     checkpoint_now()
@@ -341,7 +349,8 @@ def make_context(cfg: dict) -> dict:
         # Smoke test: two training crystals, every 30th validation and test frame (all groups, all angles).
         frames = {"train": frames["train"][:160], "val": frames["val"][::30],
                   "test": np.union1d(frames["test"][::30], data.example_frames(manifest))}
-    return {"manifest": manifest, "dataset": data.FrameDataset(cfg, manifest),
+    from . import a8
+    return {"manifest": manifest, "dataset": data.FrameDataset(cfg, manifest), "unresolved": a8.load_unresolved(cfg),
             "centres": data.load_references(cfg), "train_frames": frames["train"],
             "val_frames": frames["val"], "test_frames": frames["test"],
             "group_index": manifest["group"].map(groups).to_numpy(), "n_groups": len(groups),

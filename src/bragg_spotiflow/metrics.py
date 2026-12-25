@@ -123,11 +123,24 @@ class Scored:
     ref_strength: np.ndarray      # (n_ref,) I_G
     ref_pred: np.ndarray          # (n_ref,) index of the matching candidate, -1 = never matched
     radius: float
+    # Three-class (A8) scoring only; None for the two-class (A7) scoring.
+    duplicate: np.ndarray | None = None       # (n_pred,) false positive beside an already claimed peak or unresolved site
+    ignored: np.ndarray | None = None         # candidates absorbed by unresolved sites (removed from ``pred``), or flags
+    ignored_per_frame: np.ndarray | None = None   # (n_frames,) number of absorbed candidates
+    unresolved_per_frame: np.ndarray | None = None  # (n_frames,) number of unresolved sites
 
 
 def score(pred: np.ndarray, frames: np.ndarray, frame_group: np.ndarray, n_groups: int, centres: dict,
-          radius: float = 2.0, use_anchor: bool = False) -> Scored:
-    """Match the candidates of ``frames`` to the A7 references with the ranked matcher."""
+          radius: float = 2.0, use_anchor: bool = False, unresolved: dict | None = None, ignore_radius: float = 2.0,
+          count_ignored_as_false: bool = False) -> Scored:
+    """Match the candidates of ``frames`` to the reference peaks with the ranked matcher.
+
+    With ``unresolved`` (A8: ``start``, ``row``, ``col`` per frame, like ``centres``) the three-class rule of the label
+    study (v2, section 7) is applied: peaks first; then every candidate left over, in ranking order, is absorbed by the
+    nearest unclaimed unresolved site within ``ignore_radius`` (inclusive) and leaves the ranked list; the rest are
+    false positives, flagged ``duplicate`` when they lie within reach of a peak or an unresolved site (all of which
+    were claimed earlier). ``count_ignored_as_false`` keeps the absorbed candidates as false positives (sensitivity
+    check). Without ``unresolved`` the result is the two-class scoring used for A7, unchanged."""
     frames = np.asarray(frames)
     position = {int(f): i for i, f in enumerate(frames)}
     pred_frame = np.fromiter((position[int(f)] for f in pred["frame"]), np.int64, len(pred))
@@ -141,6 +154,8 @@ def score(pred: np.ndarray, frames: np.ndarray, frame_group: np.ndarray, n_group
     pred_ref = np.full(len(pred), -1, np.int64)
     pred_distance = np.full(len(pred), np.nan)
     ref_pred = np.full(ref_start[-1], -1, np.int64)
+    absorbed, duplicate = np.zeros(len(pred), bool), np.zeros(len(pred), bool)
+    n_sites = np.zeros(len(frames), np.int64)
     rows = pred["anchor_row" if use_anchor else "row"].astype(np.float64)
     cols = pred["anchor_col" if use_anchor else "col"].astype(np.float64)
     for i, f in enumerate(frames):
@@ -149,13 +164,42 @@ def score(pred: np.ndarray, frames: np.ndarray, frame_group: np.ndarray, n_group
         ref_rc[ref_start[i]:ref_start[i + 1]] = ref
         ref_strength[ref_start[i]:ref_start[i + 1]] = centres["I_G"][a:b]
         s, e = starts[i], starts[i + 1]
-        index, distance = ranked_matches(np.column_stack([rows[s:e], cols[s:e]]), ref, radius)
+        points = np.column_stack([rows[s:e], cols[s:e]])
+        index, distance = ranked_matches(points, ref, radius)
         hit = index >= 0
         pred_ref[s:e][hit] = index[hit] + ref_start[i]
         pred_distance[s:e] = distance
         ref_pred[index[hit] + ref_start[i]] = np.flatnonzero(hit) + s
-    return Scored(frames, np.asarray(frame_group), n_groups, pred, pred_frame, pred_ref, pred_distance,
-                  np.repeat(np.arange(len(frames)), counts), ref_rc, ref_strength, ref_pred, radius)
+        if unresolved is not None:
+            ua, ub = unresolved["start"][f], unresolved["start"][f + 1]
+            sites = np.column_stack([unresolved["row"][ua:ub], unresolved["col"][ua:ub]]).astype(np.float64)
+            n_sites[i] = len(sites)
+            left = np.flatnonzero(~hit)
+            if len(sites) and len(left):
+                taken, _ = ranked_matches(points[left], sites, ignore_radius)
+                absorbed[s:e][left[taken >= 0]] = True
+            rest = ~hit & ~absorbed[s:e]
+            if rest.any():
+                near = np.zeros(e - s, bool)
+                if len(ref):
+                    near |= cKDTree(ref).query(points)[0] <= radius
+                if len(sites):
+                    near |= cKDTree(sites).query(points)[0] <= ignore_radius
+                duplicate[s:e] = rest & near
+    ref_frame = np.repeat(np.arange(len(frames)), counts)
+    if unresolved is None:
+        return Scored(frames, np.asarray(frame_group), n_groups, pred, pred_frame, pred_ref, pred_distance,
+                      ref_frame, ref_rc, ref_strength, ref_pred, radius)
+    per_frame = np.bincount(pred_frame[absorbed], minlength=len(frames))
+    if count_ignored_as_false:
+        return Scored(frames, np.asarray(frame_group), n_groups, pred, pred_frame, pred_ref, pred_distance, ref_frame, ref_rc,
+                      ref_strength, ref_pred, radius, duplicate, absorbed, per_frame, n_sites)
+    keep = ~absorbed
+    new_index = np.cumsum(keep) - 1
+    matched = ref_pred >= 0
+    ref_pred[matched] = new_index[ref_pred[matched]]
+    return Scored(frames, np.asarray(frame_group), n_groups, pred[keep], pred_frame[keep], pred_ref[keep], pred_distance[keep],
+                  ref_frame, ref_rc, ref_strength, ref_pred, radius, duplicate[keep], pred[absorbed], per_frame, n_sites)
 
 
 def ranked_levels(cfg: dict, s: Scored):

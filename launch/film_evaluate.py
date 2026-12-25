@@ -40,8 +40,13 @@ cfg = core.load_config("ec2")
 runs = cfg["machine"]["runs"]
 FILM_DIR = runs / "film" / "fits" / "A1f_s0"
 DRYRUN = os.environ.get("FILM_EVAL_DRYRUN")
+# FILM_EVAL_CHECKPOINT=<file> FILM_EVAL_TAG=<name>: evaluate another FiLM checkpoint as the main FiLM model (the fit was
+# stopped at epoch 15 on 25 December 2026), output evaluation_<name>.json.
+OTHER = os.environ.get("FILM_EVAL_CHECKPOINT")
+TAG = os.environ.get("FILM_EVAL_TAG", "")
+FILM_LABEL = "FiLM, evaluated checkpoint" if (OTHER or DRYRUN) else "FiLM, epoch 25"
 MODELS = [("baseline, epoch 25", runs / "fits" / "A1_s0" / "best.pt", "A1", 25),
-          ("FiLM, epoch 25", Path(DRYRUN) if DRYRUN else FILM_DIR / "resume_0042075.pt", "A1f", None if DRYRUN else 25),
+          (FILM_LABEL, Path(OTHER or DRYRUN) if (OTHER or DRYRUN) else FILM_DIR / "resume_0042075.pt", "A1f", None if (OTHER or DRYRUN) else 25),
           ("FiLM, best epoch", FILM_DIR / "best.pt", "A1f", None)]
 RHO = [(1.0, 1e9, "over 1 (no overlap)"), (0.75, 1.0, "0.75 to 1 (mild)"), (0.5, 0.75, "0.5 to 0.75 (moderate)"), (0.0, 0.5, "under 0.5 (severe)")]
 THICK = [(20, 100, "20 to 100 A"), (120, 300, "120 to 300 A"), (320, 500, "320 to 500 A")]
@@ -169,6 +174,19 @@ def breakdown(s, t):
     found[s.pred_ref[tp]] = True
     dist = np.full(len(s.ref_frame), np.nan)
     dist[s.pred_ref[tp]] = s.pred_distance[tp]
+    # weak and strong reflections: quartiles of the label strength I_G (dataPots) over all validation labels
+    out["by_strength"] = []
+    for q in range(4):
+        ms = (s.ref_strength >= strength_edges[q]) & (s.ref_strength < strength_edges[q + 1])
+        out["by_strength"].append({"quartile": q + 1, "I_G_from": float(strength_edges[q]), "I_G_to": float(strength_edges[q + 1]), "labels": int(ms.sum()),
+                                   "recall": float(found[ms].mean()) if ms.any() else None, "localization_px": localization(dist[ms & found]),
+                                   "recall_by_angle": {f"{a:g} mrad": float(found[ms & (alpha[s.ref_frame] == a)].mean()) for a in ANGLES}})
+    out["by_angle_and_thickness"] = {}
+    for a in ANGLES:
+        for lo, hi, name in THICK:
+            f = (alpha == a) & (thickness >= lo) & (thickness <= hi)
+            r = summary(s, t, f, f[s.ref_frame])
+            out["by_angle_and_thickness"][f"{a:g} mrad, {name}"] = {k: r[k] for k in ("frames", "precision", "recall", "f1")} | {"localization_rmse_px": r["localization_px"].get("rmse")}
     for lo, hi, name in RHO:
         m = (rho >= lo) & (rho < hi)
         both = found[m] & found[partner[m]]
@@ -231,13 +249,15 @@ with (contextlib.nullcontext() if DRYRUN else core.run_lock(cfg)):
             d, j = cKDTree(rc).query(rc, k=2)
             rho[starts[i]:starts[i + 1]] = d[:, 1] / (2.0 * film_mod.disk_radius_px(alpha[i]))
             partner[starts[i]:starts[i + 1]] = starts[i] + j[:, 1]
-    common_tp = int(0.9 * min(int(((s.pred["score"] >= best_threshold(s)) & (s.pred_ref >= 0)).sum()) for k, s in scored.items() if "epoch 25" in k))
+    strength_edges = np.quantile(s0.ref_strength, [0.0, 0.25, 0.5, 0.75, 1.0])
+    strength_edges[-1] = np.inf
+    common_tp = int(0.9 * min(int(((s.pred["score"] >= best_threshold(s)) & (s.pred_ref >= 0)).sum()) for k, s in scored.items() if k in ("baseline, epoch 25", FILM_LABEL)))
     for label, s in scored.items():
         results[label]["best_f1"] = breakdown(s, best_threshold(s))
         results[label]["common_recall"] = breakdown(s, threshold_for_tp(s, common_tp))
 
     # localization on the labels that the baseline and the FiLM model (epoch 25) both find, each at its best-F1 threshold
-    sa, sb = scored["baseline, epoch 25"], scored["FiLM, epoch 25"]
+    sa, sb = scored["baseline, epoch 25"], scored[FILM_LABEL]
 
     def found_distance(s):
         tp = (s.pred["score"] >= best_threshold(s)) & (s.pred_ref >= 0)
@@ -253,10 +273,10 @@ with (contextlib.nullcontext() if DRYRUN else core.run_lock(cfg)):
     for a in ANGLES:
         ma = common & (alpha[sa.ref_frame] == a)
         common_refs["by_angle"][f"{a:g} mrad"] = {"baseline": localization(da[ma]), "film": localization(db[ma])}
-    results["FiLM, epoch 25"]["labels_found_by_baseline_and_film"] = common_refs
+    results[FILM_LABEL]["labels_found_by_baseline_and_film"] = common_refs
 
     # counterfactual metadata for the FiLM model at epoch 25: the same images with another angle supplied
-    net = nets["FiLM, epoch 25"]
+    net = nets[FILM_LABEL]
     true_alpha_for = film_mod.alpha_for
     counter = {}
     cases = {f"every frame told {a:g} mrad": (lambda n, d, frames, a=a: [a] * len(frames)) for a in ANGLES}
@@ -280,7 +300,7 @@ with (contextlib.nullcontext() if DRYRUN else core.run_lock(cfg)):
                          "heatmap_lv0": r["validation_losses"]["heatmap_lv0"], "flow": r["validation_losses"]["flow"], "total": r["validation_losses"]["loss"],
                          "f1_by_true_angle": {f"{a:g} mrad": summary(s, t, alpha == a, (alpha == a)[s.ref_frame])["f1"] for a in ANGLES}}
         core.log(f"counterfactual, {name}: IR-AP {r['irap']:.4f}")
-    results["FiLM, epoch 25"]["counterfactual_metadata"] = counter
+    results[FILM_LABEL]["counterfactual_metadata"] = counter
 
     # learned coefficients per angle
     with torch.no_grad():
@@ -291,13 +311,13 @@ with (contextlib.nullcontext() if DRYRUN else core.run_lock(cfg)):
         layers.append({"layer": k, "part": part, "channels": int(g.shape[1]),
                        "mean_abs_gamma": [float(g[i].abs().mean()) for i in range(3)], "mean_abs_beta": [float(b[i].abs().mean()) for i in range(3)],
                        "gamma_change_1_to_4_mrad": float((g[2] - g[0]).abs().mean()), "beta_change_1_to_4_mrad": float((b[2] - b[0]).abs().mean())})
-    results["FiLM, epoch 25"]["film"] = {"angles_mrad": list(ANGLES), "film_parameters": net.n_film_parameters, "layers": layers,
+    results[FILM_LABEL]["film"] = {"angles_mrad": list(ANGLES), "film_parameters": net.n_film_parameters, "layers": layers,
                                          "normalization": {"log_radius_mean": float(net.meta_mean), "log_radius_std": float(net.meta_std)}}
 
 out = {"frames": int(len(val)), "split": "validation (20 crystals); the test split was not read", "labels": int(len(s0.ref_frame)), "common_true_positives": common_tp,
        "match_radius_px": float(cfg["decode"]["match_radius_px"]), "disk_radius_px": {f"{a:g} mrad": float(film_mod.disk_radius_px(a)) for a in ANGLES},
        "commit": core.git_commit(), "time": core.utc_now(), "models": results}
-core.write_json(runs / "film" / ("evaluation_dryrun.json" if DRYRUN else "evaluation.json"), out)
+core.write_json(runs / "film" / ("evaluation_dryrun.json" if DRYRUN else f"evaluation_{TAG}.json" if TAG else "evaluation.json"), out)
 for label, r in results.items():
     b, c = r["best_f1"]["all"], r["common_recall"]["all"]
     print(f"\n== {label} (epoch {r['epoch']}): IR-AP {r['irap']:.4f} AP {r['ap']:.4f} | heatmap {r['heatmap_loss_all_levels']:.4f} flow {r['validation_losses']['flow']:.4f} | "
@@ -305,6 +325,7 @@ for label, r in results.items():
           f"loc at common recall: median {c['localization_px']['median']:.4f} rmse {c['localization_px']['rmse']:.4f} p95 {c['localization_px']['p95']:.4f} | {1e3 * r['seconds_per_frame_with_decoding']:.1f} ms/frame")
     print("   by angle (F1, recall, loc rmse):", {k: (round(v["f1"], 4), round(v["recall"], 4), round(v["localization_px"]["rmse"], 4)) for k, v in r["best_f1"]["by_angle"].items()})
     print("   by thickness (F1, recall):", {k: (round(v["f1"], 4), round(v["recall"], 4)) for k, v in r["best_f1"]["by_thickness"].items()})
+    print("   by label strength quartile, weakest first (recall):", [round(x["recall"], 4) for x in r["best_f1"]["by_strength"]])
     print("   by separation (labels, recall, both found):", [(x["rho"], x["labels"], round(x["recall"], 4), round(x["both_members_of_the_pair_found"], 4)) for x in r["best_f1"]["by_separation"]])
     h, px, lv, lt = r["heatmap_only"], r["decoded_displacement_near_centres_px"], r["loss_terms_validation"], r["loss_terms_training_sample_eval_mode"]
     print(f"   heatmap only: IR-AP {h['irap']:.4f} AP {h['ap']:.4f} F1 {h['best_f1']['f1']:.4f} | same candidates, loc rmse heatmap only {h['candidates_matched_both_ways']['localization_px_heatmap_only']['rmse']:.4f} "
