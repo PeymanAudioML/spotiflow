@@ -21,9 +21,44 @@ import torch.nn.functional as F
 CONFIGS = {"A": "general", "B": "synth_complex", "C": None, "D": "fluo_live", "E": "hybiss"}
 
 
+# Flow loss of a fit, from an optional third character of its identifier: "A1" = L1 (the package's loss, the default),
+# "A1c" = cosine distance, "A1g" = geodesic distance. The first two characters keep their meaning.
+FLOW_LOSSES = {"": "l1", "c": "cosine", "g": "geodesic"}
+
+
 def parse_config(config_id: str) -> tuple[str | None, bool]:
     """``"D2"`` -> (``"fluo_live"``, Soft Dice on)."""
     return CONFIGS[config_id[0]], config_id[1] == "2"
+
+
+def flow_loss_of(config_id: str) -> str:
+    """``"A1"`` -> ``"l1"``, ``"A1c"`` -> ``"cosine"``, ``"A1g"`` -> ``"geodesic"``."""
+    return FLOW_LOSSES[config_id[2:]]
+
+
+def flow_error(pred: torch.Tensor, target: torch.Tensor, kind: str, eps: float = 1e-12) -> torch.Tensor:
+    """Per-pixel error between the predicted and the target stereographic flow, both ``(B, 3, H, W)``.
+
+    ``l1``       ``(B, 3, H, W)``: absolute difference of every component (Spotiflow's flow loss before weighting).
+    ``cosine``   ``(B, 1, H, W)``: ``1 - <p, t>``, in [0, 2]; 0 for equal, 1 for orthogonal, 2 for opposite vectors.
+    ``geodesic`` ``(B, 1, H, W)``: the angle between p and t in radians, ``2 atan2(|p - t|, |p + t|)``, in [0, pi].
+
+    The prediction is used as the network returns it (unit length, ``F.normalize`` in the model's forward pass). For
+    the two angular errors the target is renormalized, because the cached targets are stored in float16 and are unit
+    vectors only to about 1e-3; ``l1`` uses the target unchanged, as before. The two norms of the geodesic form are
+    ``sqrt(sum of squares + eps)``: values and gradients stay finite for equal and for opposite vectors, at the price
+    of a floor of ``sqrt(eps)`` = 1e-6 rad on the smallest angle and gradients that fade below that angle.
+    """
+    if kind == "l1":
+        return torch.abs(pred - target)
+    target = F.normalize(target, dim=1)
+    if kind == "cosine":
+        return 1.0 - (pred * target).sum(dim=1, keepdim=True)
+    if kind == "geodesic":
+        diff = torch.sqrt(((pred - target) ** 2).sum(dim=1, keepdim=True) + eps)
+        total = torch.sqrt(((pred + target) ** 2).sum(dim=1, keepdim=True) + eps)
+        return 2.0 * torch.atan2(diff, total)
+    raise ValueError(f"unknown flow loss {kind!r}")
 
 
 def build_model(config_id: str, seed: int):
@@ -68,8 +103,16 @@ def level_masks(valid: torch.Tensor, levels: int) -> list[torch.Tensor]:
 
 
 def spotiflow_loss(out: dict, batch: dict, *, pos_weight: float = 10.0, positive_threshold: float = 0.01,
-                   dice_weight: float = 0.0, dice_eps: float = 1e-6) -> dict:
+                   dice_weight: float = 0.0, dice_eps: float = 1e-6, flow_loss: str = "l1",
+                   flow_metrics: bool = False, sigma: float = 1.0) -> dict:
     """Masked Spotiflow loss, optionally plus ``dice_weight`` x Soft Dice. All terms are computed in float32.
+
+    ``flow_loss`` selects the flow term (:func:`flow_error`): ``l1`` (default, the package's loss, unchanged),
+    ``cosine`` or ``geodesic``. Every choice is multiplied by the same level-0 weight and averaged over the valid
+    entries; ``l1`` has three entries per pixel, the angular errors one. ``flow_metrics`` adds, without gradients and
+    whatever the training loss is, the three flow errors with that same weighting (``flow_l1``, ``flow_cosine``,
+    ``flow_geodesic``) and the decoded displacement error in pixels at valid pixels whose target heatmap is at least
+    0.5 (``flow_px`` mean, ``flow_px_sq`` mean square).
 
     Parameters
     ----------
@@ -95,7 +138,8 @@ def spotiflow_loss(out: dict, batch: dict, *, pos_weight: float = 10.0, positive
     for lv, (z, y, v) in enumerate(zip(logits, targets, masks)):
         bce = F.binary_cross_entropy_with_logits(z, y, reduction="none") / 4**lv
         terms[f"heatmap_lv{lv}"] = masked_mean(bce * weight if lv == 0 else bce, v)
-    terms["flow"] = masked_mean(torch.abs(out["flow"].float() - batch["flow"].float()) * weight, masks[0])
+    pred_flow, target_flow = out["flow"].float(), batch["flow"].float()
+    terms["flow"] = masked_mean(flow_error(pred_flow, target_flow, flow_loss) * weight, masks[0])
     base = sum(terms.values())
     terms["base"] = base
     if dice_weight:
@@ -110,6 +154,18 @@ def spotiflow_loss(out: dict, batch: dict, *, pos_weight: float = 10.0, positive
     else:
         terms["dice"] = torch.zeros((), device=base.device)
         terms["loss"] = base
+    if flow_metrics:
+        with torch.no_grad():
+            p, t = pred_flow.detach(), target_flow
+            for kind in ("l1", "cosine", "geodesic"):
+                terms[f"flow_{kind}"] = masked_mean(flow_error(p, t, kind) * weight, masks[0])
+            # Decoded displacement (row, col) in pixels, the package's flow_to_vector: sigma * (y', x') / (1 + z').
+            decode = lambda f: sigma * f[:, 1:3] / (1.0 + f[:, 0:1] + 1e-20)        # noqa: E731
+            near = masks[0] & (targets[0] >= 0.5)
+            square = ((decode(p) - decode(F.normalize(t, dim=1))) ** 2).sum(dim=1, keepdim=True)
+            square = torch.where(near, square, torch.zeros_like(square))    # far from a centre 1 + z' is near 0
+            terms["flow_px"] = masked_mean(torch.sqrt(square), near)
+            terms["flow_px_sq"] = masked_mean(square, near)
     return terms
 
 

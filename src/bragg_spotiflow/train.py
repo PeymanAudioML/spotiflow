@@ -150,6 +150,9 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                    "positive_threshold": float(loss_cfg["positive_threshold"]),
                    "dice_weight": float(loss_cfg["dice_weight"]) if dice else 0.0,
                    "dice_eps": float(loss_cfg["dice_eps"])}
+    if model_mod.flow_loss_of(config_id) != "l1":       # "A1c", "A1g": another flow loss, common flow errors logged
+        loss_kwargs |= {"flow_loss": model_mod.flow_loss_of(config_id), "flow_metrics": True,
+                        "sigma": float(cfg["targets"]["sigma"])}
     context = context or make_context(cfg)
     manifest, dataset, centres = context["manifest"], context["dataset"], context["centres"]
     train_frames = context["train_frames"] if train_frames is None else train_frames
@@ -253,13 +256,14 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                                                       **{k: v / window_n for k, v in window.items()}})
                     window, window_n, tick = {}, 0, now
                     if status:
-                        remaining = (total - state["update"]) * speed
+                        target = stop_after_update or total      # a fit stopped early on purpose reports that end
+                        remaining = (target - state["update"]) * speed
                         fits_left = fit_position[1] - fit_position[0]
                         status.set(fit=f"{config_id}_s{seed}", fit_index=f"{fit_position[0]} of {fit_position[1]}",
-                                   update=f"{state['update']} / {total}",
-                                   epoch=f"{state['update'] / per_epoch:.2f} / {epochs}",
+                                   update=f"{state['update']} / {target}",
+                                   epoch=f"{state['update'] / per_epoch:.2f} / {target / per_epoch:g}",
                                    s_per_update=round(speed, 4), eta_fit=_eta(remaining),
-                                   eta_run=_eta(remaining + fits_left * total * speed),
+                                   eta_run=_eta(remaining + fits_left * target * speed),
                                    best_val_irap=state["best"]["irap"] if state["best"]["epoch"] else None)
                 at_epoch_end = state["update"] % per_epoch == 0
                 epoch_done = state["update"] // per_epoch
