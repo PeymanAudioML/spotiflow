@@ -23,13 +23,14 @@ os.environ.setdefault("MPLCONFIGDIR", "/mnt/data/tmp/mpl")
 
 from bragg_spotiflow import core  # noqa: E402
 
+RUN = "flow_loss"                         # sub-folder of <runs>; launch/film_fits.py reuses this launcher with its own
 FITS = (("A1c", 0), ("A1g", 0))          # general start, Spotiflow loss with a cosine / geodesic flow term, seed 0
 EPOCHS = 25
 
 
 def sub_run(cfg: dict) -> dict:
-    """A copy of the configuration whose run folder is ``<runs>/flow_loss`` with the data stages linked."""
-    main, sub = cfg["machine"]["runs"], cfg["machine"]["runs"] / "flow_loss"
+    """A copy of the configuration whose run folder is ``<runs>/<RUN>`` with the data stages linked."""
+    main, sub = cfg["machine"]["runs"], cfg["machine"]["runs"] / RUN
     (sub / "stages").mkdir(parents=True, exist_ok=True)
     for name in ("audit", "split", "labels", "cache", "vendor"):
         if not (sub / name).exists():
@@ -82,7 +83,7 @@ def main() -> int:
                 marker = folder / f"stopped_epoch_{EPOCHS}.json"
                 if marker.exists():
                     continue
-                status.set(state="running", stage=f"flow-loss fits, stop at epoch {EPOCHS}", fit=f"{config_id}_s{seed}",
+                status.set(state="running", stage=f"{RUN} fits, stop at epoch {EPOCHS}", fit=f"{config_id}_s{seed}",
                            fits_done=f"{k} of {len(fits)}")
                 result = train.run_fit(cfg, config_id, seed, budget, status=status, watchdog=watchdog, context=context,
                                        stop_after_update=EPOCHS * per_epoch, fit_position=(k + 1, len(fits)))

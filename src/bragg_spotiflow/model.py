@@ -21,9 +21,17 @@ import torch.nn.functional as F
 CONFIGS = {"A": "general", "B": "synth_complex", "C": None, "D": "fluo_live", "E": "hybiss"}
 
 
-# Flow loss of a fit, from an optional third character of its identifier: "A1" = L1 (the package's loss, the default),
-# "A1c" = cosine distance, "A1g" = geodesic distance. The first two characters keep their meaning.
-FLOW_LOSSES = {"": "l1", "c": "cosine", "g": "geodesic"}
+# Optional letters after the two characters of a fit identifier (the first two keep their meaning):
+#   c = cosine flow loss, g = geodesic flow loss (default: L1, the package's loss);
+#   f = FiLM conditioning on the calibrated disk radius, x = the same with shuffled metadata (the control).
+SUFFIX_LETTERS = "cgfx"
+
+
+def _suffix(config_id: str) -> str:
+    suffix = config_id[2:]
+    if any(ch not in SUFFIX_LETTERS for ch in suffix) or ("c" in suffix and "g" in suffix) or ("f" in suffix and "x" in suffix):
+        raise KeyError(f"unknown fit identifier {config_id!r}")
+    return suffix
 
 
 def parse_config(config_id: str) -> tuple[str | None, bool]:
@@ -33,7 +41,14 @@ def parse_config(config_id: str) -> tuple[str | None, bool]:
 
 def flow_loss_of(config_id: str) -> str:
     """``"A1"`` -> ``"l1"``, ``"A1c"`` -> ``"cosine"``, ``"A1g"`` -> ``"geodesic"``."""
-    return FLOW_LOSSES[config_id[2:]]
+    suffix = _suffix(config_id)
+    return "cosine" if "c" in suffix else "geodesic" if "g" in suffix else "l1"
+
+
+def film_of(config_id: str) -> str | None:
+    """``"A1"`` -> None, ``"A1f"`` -> ``"true"`` (FiLM with the frame's own metadata), ``"A1x"`` -> ``"shuffled"``."""
+    suffix = _suffix(config_id)
+    return "true" if "f" in suffix else "shuffled" if "x" in suffix else None
 
 
 def flow_error(pred: torch.Tensor, target: torch.Tensor, kind: str, eps: float = 1e-12) -> torch.Tensor:
@@ -67,12 +82,16 @@ def build_model(config_id: str, seed: int):
     from spotiflow.model import Spotiflow
     name, _ = parse_config(config_id)
     if name is not None:
-        return Spotiflow.from_pretrained(name, map_location="cpu", verbose=False)
-    reference = Spotiflow.from_pretrained("general", map_location="cpu", verbose=False)
-    generator_state = torch.random.get_rng_state()
-    torch.manual_seed(1_000_003 + int(seed))        # initialization stream, separate from the sampling stream
-    model = Spotiflow(copy.deepcopy(reference.config))
-    torch.random.set_rng_state(generator_state)
+        model = Spotiflow.from_pretrained(name, map_location="cpu", verbose=False)
+    else:
+        reference = Spotiflow.from_pretrained("general", map_location="cpu", verbose=False)
+        generator_state = torch.random.get_rng_state()
+        torch.manual_seed(1_000_003 + int(seed))        # initialization stream, separate from the sampling stream
+        model = Spotiflow(copy.deepcopy(reference.config))
+        torch.random.set_rng_state(generator_state)
+    if film_of(config_id) is not None:                  # "A1f", "A1x": the same model inside a FiLM wrapper
+        from .film import FiLMSpotiflow
+        model = FiLMSpotiflow(model, where="all", shuffled=film_of(config_id) == "shuffled", seed=seed)
     return model
 
 

@@ -19,6 +19,7 @@ import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
 from . import core, data, decode, metrics, split  # noqa: E402
+from . import film as film_mod  # noqa: E402
 from . import model as model_mod  # noqa: E402
 
 
@@ -75,7 +76,7 @@ def predict(cfg: dict, net, frames: np.ndarray, dataset: data.FrameDataset, devi
         b = data.unpack(raw, device)
         ids = [int(f) for f in b["frame"]]
         img = b["img"] if images_fn is None else images_fn(ids).to(device)
-        out = net(img)
+        out = film_mod.forward(net, img, dataset, ids)        # a FiLM model gets the angles of the frames
         geometry = data.geometry_tensor(cfg, dataset.alpha[ids], device)
         found.append(decode.decode_batch(out["heatmaps"][0][:, 0], out["flow"], geometry, ids,
                                          radius=float(cfg["decode"]["nms_radius_px"]),
@@ -165,6 +166,13 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
 
     net = model_mod.build_model(config_id, seed).to(device)
     net.train()
+    film_info = None
+    if isinstance(net, film_mod.FiLMSpotiflow):         # metadata statistics from the training frames only
+        if accumulate != 1:
+            raise core.StopAndAsk("FiLM fits need accumulate = 1 (the frames of a batch give its metadata).")
+        film_info = net.fit_normalization(dataset.alpha[np.asarray(train_frames)]) | {
+            "where": net.where, "shuffled": net.shuffled, "conditioned_layers": len(net.channels),
+            "film_parameters": net.n_film_parameters, "mrad_per_pixel": film_mod.MRAD_PER_PIXEL}
     init_hash = model_mod.state_hash(net)
     optimizer = torch.optim.AdamW((p for p in net.parameters() if p.requires_grad), lr=float(t["lr"]),
                                   weight_decay=float(t["weight_decay"]))
@@ -185,6 +193,7 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
         torch.manual_seed(ORDER_SEED_BASE + seed)
         core.write_json(folder / "init.json", {"fit": [config_id, seed], "init_state_sha256": init_hash,
                                                "budget": budget, "loss": loss_kwargs, "time": core.utc_now(),
+                                               **({"film": film_info} if film_info else {}),
                                                "parameters": sum(p.numel() for p in net.parameters()),
                                                "trainable": sum(p.numel() for p in net.parameters()
                                                                 if p.requires_grad)})
@@ -232,7 +241,7 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                 terms_sum = {}
                 for part in parts:
                     with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
-                        out = net(part["img"])
+                        out = film_mod.forward(net, part["img"], dataset, b["frame"]) if film_info else net(part["img"])
                     terms = model_mod.spotiflow_loss(out, part, **loss_kwargs)
                     share = len(part["img"]) / len(b["img"])
                     scaler.scale(terms["loss"] * share).backward()
