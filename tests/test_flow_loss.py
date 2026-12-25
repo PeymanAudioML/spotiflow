@@ -186,8 +186,10 @@ def test_flow_metrics_are_extra_terms_only():
         assert torch.equal(plain[key], with_metrics[key])
     assert torch.equal(with_metrics["flow_geodesic"], with_metrics["flow"])
     assert torch.equal(with_metrics["flow_l1"], M.spotiflow_loss(out, batch)["flow"])
-    for key in ("flow_cosine", "flow_px", "flow_px_sq"):
+    for key in ("flow_cosine", "flow_px", "flow_px_sq", "flow_px_rejected"):
         assert torch.isfinite(with_metrics[key])
+    # random unit predictions decode to long displacements at many pixels: they are rejected, so the error stays bounded
+    assert float(with_metrics["flow_px"]) <= 1.18 + 2.0 ** 0.5 and 0.0 < float(with_metrics["flow_px_rejected"]) < 1.0
     assert not with_metrics["flow_l1"].requires_grad
 
 
@@ -204,3 +206,19 @@ def test_decoded_displacement_error_in_pixels():
     terms = M.spotiflow_loss(out, batch, flow_metrics=True)
     assert abs(float(terms["flow_px"]) - 0.3) < 1e-4
     assert abs(float(terms["flow_px_sq"]) - 0.09) < 1e-4
+    assert float(terms["flow_px_rejected"]) == 0.0
+
+
+def test_decoded_displacement_error_is_bounded_for_a_prediction_pointing_far_away():
+    """A prediction that points to a centre 9 px away, at the pixels of a true centre, is rejected like the decoder does."""
+    from spotiflow import utils
+    points = torch.tensor([[10.3, 12.6]]).numpy()
+    target = torch.from_numpy(utils.points_to_flow(points, (24, 24), sigma=1.0).transpose(2, 0, 1))[None]
+    heat = torch.from_numpy(utils.points_to_prob(points, (24, 24), mode="max", sigma=1.0))[None, None]
+    batch = {"heatmaps": [heat, heat[..., ::2, ::2], heat[..., ::4, ::4], heat[..., ::8, ::8]], "flow": target,
+             "valid": torch.ones(1, 1, 24, 24, dtype=torch.bool)}
+    far = torch.from_numpy(utils.points_to_flow(torch.tensor([[19.3, 12.6]]).numpy(), (24, 24), sigma=1.0).transpose(2, 0, 1))[None]
+    out = {"heatmaps": [torch.zeros_like(h) for h in batch["heatmaps"]] + [torch.zeros(1, 1, 1, 1)], "flow": far}
+    terms = M.spotiflow_loss(out, batch, flow_metrics=True)
+    assert float(terms["flow_px_rejected"]) == 1.0
+    assert 0.0 < float(terms["flow_px"]) <= 1.18                     # the error is the true displacement itself

@@ -112,7 +112,10 @@ def spotiflow_loss(out: dict, batch: dict, *, pos_weight: float = 10.0, positive
     entries; ``l1`` has three entries per pixel, the angular errors one. ``flow_metrics`` adds, without gradients and
     whatever the training loss is, the three flow errors with that same weighting (``flow_l1``, ``flow_cosine``,
     ``flow_geodesic``) and the decoded displacement error in pixels at valid pixels whose target heatmap is at least
-    0.5 (``flow_px`` mean, ``flow_px_sq`` mean square).
+    0.5, that is within 1.18 px of a centre (``flow_px`` mean, ``flow_px_sq`` mean square). The decoded displacement
+    ``sigma (y', x') / (1 + z')`` is unbounded when z' is near -1, so the decoder's rule is applied to the
+    prediction: a displacement longer than sqrt(2) px is rejected and counts as no refinement (zero displacement);
+    ``flow_px_rejected`` is the share of those pixels.
 
     Parameters
     ----------
@@ -162,10 +165,14 @@ def spotiflow_loss(out: dict, batch: dict, *, pos_weight: float = 10.0, positive
             # Decoded displacement (row, col) in pixels, the package's flow_to_vector: sigma * (y', x') / (1 + z').
             decode = lambda f: sigma * f[:, 1:3] / (1.0 + f[:, 0:1] + 1e-20)        # noqa: E731
             near = masks[0] & (targets[0] >= 0.5)
-            square = ((decode(p) - decode(F.normalize(t, dim=1))) ** 2).sum(dim=1, keepdim=True)
+            offset = decode(p)
+            rejected = ~(offset.norm(dim=1, keepdim=True) <= 2.0 ** 0.5)           # also true for non-finite values
+            offset = torch.where(rejected, torch.zeros_like(offset), offset)
+            square = ((offset - decode(F.normalize(t, dim=1))) ** 2).sum(dim=1, keepdim=True)
             square = torch.where(near, square, torch.zeros_like(square))    # far from a centre 1 + z' is near 0
             terms["flow_px"] = masked_mean(torch.sqrt(square), near)
             terms["flow_px_sq"] = masked_mean(square, near)
+            terms["flow_px_rejected"] = masked_mean(rejected.float(), near)
     return terms
 
 

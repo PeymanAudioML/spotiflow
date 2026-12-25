@@ -2,6 +2,7 @@
 """Flow-loss comparison on the `general` start: cosine and geodesic flow loss against the study's L1 fit A1_s0.
 
     python launch/flow_loss_fits.py                 # the two fits, one after the other, each to epoch 25
+    python launch/flow_loss_fits.py --only A1g      # only the named fit(s), comma separated
     python launch/flow_loss_fits.py --regression    # 200 updates of the L1 fit, compared with the record of A1_s0
 
 Everything but the flow loss is the recipe of A1_s0: same initial weights, seed, batch order, optimizer, learning
@@ -41,7 +42,11 @@ def sub_run(cfg: dict) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--regression", action="store_true")
+    parser.add_argument("--only", default=None, help="comma-separated fit identifiers, e.g. A1g")
     args = parser.parse_args()
+    fits = [f for f in FITS if args.only is None or f[0] in args.only.split(",")]
+    if not fits:
+        parser.error(f"--only names none of {[f[0] for f in FITS]}")
     main_cfg = core.load_config("ec2")
     budget = core.read_json(main_cfg["machine"]["runs"] / "benchmark" / "budget.json")      # the frozen budget of the study
     cfg = sub_run(main_cfg)
@@ -72,15 +77,15 @@ def main() -> int:
         status = core.Status(cfg).start()
         watchdog = train.Watchdog()
         try:
-            for k, (config_id, seed) in enumerate(FITS):
+            for k, (config_id, seed) in enumerate(fits):
                 folder = train.fit_dir(cfg, config_id, seed)
                 marker = folder / f"stopped_epoch_{EPOCHS}.json"
                 if marker.exists():
                     continue
                 status.set(state="running", stage=f"flow-loss fits, stop at epoch {EPOCHS}", fit=f"{config_id}_s{seed}",
-                           fits_done=f"{k} of {len(FITS)}")
+                           fits_done=f"{k} of {len(fits)}")
                 result = train.run_fit(cfg, config_id, seed, budget, status=status, watchdog=watchdog, context=context,
-                                       stop_after_update=EPOCHS * per_epoch, fit_position=(k + 1, len(FITS)))
+                                       stop_after_update=EPOCHS * per_epoch, fit_position=(k + 1, len(fits)))
                 history = core.read_json(folder / "history.json")
                 best = max(history["val"], key=lambda v: (v["irap"], -v["epoch"]))
                 core.write_json(marker, {"fit": [config_id, seed], **result, "epochs_trained": EPOCHS,
@@ -88,7 +93,7 @@ def main() -> int:
                                          "best": {"irap": best["irap"], "epoch": best["epoch"], "ap": best["ap"]},
                                          "final_val": history["val"][-1], "commit": core.git_commit(), "time": core.utc_now()})
                 core.log(f"fit {config_id}_s{seed}: stopped after epoch {EPOCHS} as planned, best val IR-AP {best['irap']:.4f} at epoch {best['epoch']}")
-            status.set(state="complete", stage=None, fit=None, fits_done=f"{len(FITS)} of {len(FITS)}", update=None, epoch=None,
+            status.set(state="complete", stage=None, fit=None, fits_done=f"{len(fits)} of {len(fits)}", update=None, epoch=None,
                        eta_fit=None, eta_run=None)
             return 0
         except Exception:
