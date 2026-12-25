@@ -47,11 +47,15 @@ MATCH = float(cfg["decode"]["match_radius_px"])
 THICK = [(20, 100, "20 to 100 A"), (120, 300, "120 to 300 A"), (320, 500, "320 to 500 A")]
 DENSITY = [(0, 5, "dense (neighbours under 5 px)"), (5, 8, "medium (5 to 8 px)"), (8, 1e9, "sparse (over 8 px)")]
 ANGLES = (1.0, 2.0, 4.0)
-device = torch.device("cuda")
+DRYRUN = bool(os.environ.get("A8_EVAL_DRYRUN"))               # CPU, 60 frames, no lock, separate output: a test of this script
+device = torch.device("cpu" if DRYRUN else "cuda")
 context = train.make_context(cfg)
 dataset, centres, unresolved = context["dataset"], context["centres"], context["unresolved"]
 assert unresolved is not None
 val = np.asarray(context["val_frames"])
+if DRYRUN:
+    val = val[::25]
+    cfg["machine"]["workers"] = 0
 man = context["manifest"].set_index("frame").loc[val]
 alpha, thickness, crystal = man["alpha_mrad"].to_numpy(float), man["thickness_A"].to_numpy(float), man["crystal"].to_numpy()
 group = context["group_index"][val]
@@ -164,30 +168,33 @@ def run_model(net):
     net.eval()
     found = {r: [] for r in RADII}
     sums, n = {}, 0
-    torch.cuda.reset_peak_memory_stats()
+    sync = torch.cuda.synchronize if device.type == "cuda" else (lambda: None)
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats()
     forward_s = decode_s = 0.0
     for raw in data.loader(dataset, [val[i:i + 32] for i in range(0, len(val), 32)], cfg["machine"]["workers"]):
         b = data.unpack(raw, device)
         ids = [int(f) for f in b["frame"]]
-        torch.cuda.synchronize(); t = time.time()
+        sync(); t = time.time()
         out = film_mod.forward(net, b["img"], dataset, ids)
-        torch.cuda.synchronize(); forward_s += time.time() - t
+        sync(); forward_s += time.time() - t
         geometry = data.geometry_tensor(cfg, dataset.alpha[ids], device)
         for r in RADII:
             t = time.time()
             found[r].append(decode.decode_batch(out["heatmaps"][0][:, 0], out["flow"], geometry, ids, radius=r, sigma=float(cfg["targets"]["sigma"])))
-            torch.cuda.synchronize(); decode_s += (time.time() - t) / len(RADII)
+            sync(); decode_s += (time.time() - t) / len(RADII)
         terms = model_mod.spotiflow_loss(out, b, **loss_kwargs)
         for key, value in terms.items():
             sums[key] = sums.get(key, 0.0) + float(value) * len(ids)
         n += len(ids)
     losses = {k: v / n for k, v in sums.items()}
     return {r: np.concatenate(v) for r, v in found.items()}, losses, {"forward_ms_per_frame": 1e3 * forward_s / n, "decode_ms_per_frame": 1e3 * decode_s / n,
-                                                                    "peak_gpu_memory_mb": torch.cuda.max_memory_allocated() / 2**20, "batch": 32}
+                                                                    "peak_gpu_memory_mb": torch.cuda.max_memory_allocated() / 2**20 if device.type == "cuda" else None, "batch": 32}
 
 
 results, table, per_crystal, scored = {}, [], [], {}
-with core.run_lock(main_cfg):
+import contextlib  # noqa: E402
+with (contextlib.nullcontext() if DRYRUN else core.run_lock(main_cfg)):
     for label, path, config_id, trained_on, epoch, matched in MODELS:
         ck = torch.load(path, map_location="cpu", weights_only=False)
         net = model_mod.build_model(config_id, 0)
@@ -295,9 +302,10 @@ out = {"split": "validation (20 crystals, 1,500 frames); the test split was not 
                  "common_operating_point": f"false positives per frame of '{reference}' with 2 px suppression at its best-F1 threshold"},
        "density_groups": {name: int(((nn_median >= lo) & (nn_median < hi)).sum()) for lo, hi, name in DENSITY},
        "commit": core.git_commit(), "time": core.utc_now(), "models": results}
-core.write_json(runs / "evaluation.json", out)
-pd.DataFrame(table).to_csv(runs / "results_table.csv", index=False)
-pd.DataFrame(per_crystal).to_csv(runs / "results_per_crystal.csv", index=False)
+suffix = "_dryrun" if DRYRUN else ""
+core.write_json(runs / f"evaluation{suffix}.json", out)
+pd.DataFrame(table).to_csv(runs / f"results_table{suffix}.csv", index=False)
+pd.DataFrame(per_crystal).to_csv(runs / f"results_per_crystal{suffix}.csv", index=False)
 print(pd.DataFrame(table)[["model", "suppression_px", "irap", "ap", "f1", "precision", "recall", "fp_per_frame", "duplicate_fp_per_frame", "ignored_per_frame",
                            "localization_median_px", "localization_rmse_px"]].round(4).to_string(index=False))
 for (label, r) in scored:
