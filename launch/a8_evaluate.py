@@ -37,6 +37,7 @@ cfg = a8.config(main_cfg)
 runs, main_runs = cfg["machine"]["runs"], main_cfg["machine"]["runs"]
 FIT = runs / "fits" / "A1_s0"
 MODELS = [(f"A8 baseline, epoch {e}", FIT / f"epoch_{e:02d}.pt", "A1", "A8", e, True) for e in (5, 10, 15)] + [
+    *[(f"A7 baseline, epoch {e} (matched rerun)", main_runs / "a7_matched" / "fits" / "A1_s0" / f"epoch_{e:02d}.pt", "A1", "A7", e, True) for e in (5, 10, 15)],
     ("A7 baseline, epoch 25 (archived)", main_runs / "fits" / "A1_s0" / "best.pt", "A1", "A7", 25, False),
     ("A7 FiLM, epoch 10 (archived)", main_runs / "film" / "fits" / "A1f_s0" / "best.pt", "A1f", "A7", 10, False),
     ("A7 FiLM, epoch 15 (archived)", main_runs / "film" / "fits" / "A1f_s0" / "resume_0025245.pt", "A1f", "A7", 15, False)]
