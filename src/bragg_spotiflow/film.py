@@ -17,6 +17,7 @@ and carry the same information; one of them is enough. The radius is used.
 
 import math
 
+import numpy as np
 import torch
 import torch.nn as nn
 
@@ -24,6 +25,14 @@ from .audit import DQ, WAVELENGTH_A
 
 MRAD_PER_PIXEL = 1e3 * WAVELENGTH_A * DQ                    # angular calibration of the detector
 PLACES = ("all", "encoder", "bottleneck", "decoder")
+# Which metadata the wrapper is given (A8 study plan of 25 December 2026):
+#   true      the frame's own angle, in training and in validation;
+#   permuted  training: the angles of the training frames permuted among them anew every epoch (their distribution and
+#             the image order are kept); validation and inference: the frame's own angle;
+#   constant  one constant value for every image in training and validation (standardized log radius 0);
+#   shuffled  (earlier control, fit letter x) an angle drawn per frame number, fixed, also in validation.
+MODES = ("true", "permuted", "constant", "shuffled")
+PERMUTATION_STREAM = 20261226                                 # seed stream of the per-epoch permutations
 
 
 def disk_radius_px(alpha_mrad):
@@ -48,10 +57,14 @@ class FiLMSpotiflow(nn.Module):
     metadata is used for exactly one forward pass; a forward pass without metadata raises an error.
     """
 
-    def __init__(self, net, *, where: str = "all", hidden: int = 64, shuffled: bool = False, seed: int = 0):
+    def __init__(self, net, *, where: str = "all", hidden: int = 64, shuffled: bool = False, seed: int = 0, mode: str | None = None):
         super().__init__()
         self.net = net
-        self.where, self.shuffled = where, bool(shuffled)
+        self.mode = mode or ("shuffled" if shuffled else "true")
+        if self.mode not in MODES:
+            raise ValueError(f"mode must be one of {MODES}")
+        self.where, self.shuffled, self.seed = where, self.mode == "shuffled", int(seed)
+        self._epoch_alpha, self._epoch = None, None           # permuted mode: frame -> angle of the current training epoch
         layers = backbone_norm_layers(net, where)
         self.channels = [m.num_features for m in layers]
         state = torch.random.get_rng_state()
@@ -90,6 +103,12 @@ class FiLMSpotiflow(nn.Module):
         self.meta_std.fill_(float(x.std(unbiased=False)))
         self.meta_fitted.fill_(True)
         return {"log_radius_mean": float(self.meta_mean), "log_radius_std": float(self.meta_std), "frames": int(x.numel())}
+
+    def constant_alpha(self) -> float:
+        """The angle whose standardized log radius is 0 (the constant input of the ``constant`` mode)."""
+        if not bool(self.meta_fitted):
+            raise RuntimeError("metadata normalization is not fitted: call fit_normalization or load a checkpoint")
+        return float(MRAD_PER_PIXEL * math.exp(float(self.meta_mean)))
 
     def encode(self, alpha_mrad) -> torch.Tensor:
         """``(B, 1)`` standardized ``log R``."""
@@ -156,11 +175,33 @@ def shuffled_alpha(frames, angles=(1.0, 2.0, 4.0), seed: int = 20261225) -> list
     return out
 
 
+def permuted_alpha(train_frames, alphas, seed: int, epoch: int) -> dict:
+    """``frame -> angle`` for one training epoch: the angles of the training frames, permuted among the frames with a
+    generator seeded by (PERMUTATION_STREAM, seed, epoch). The set of angles is unchanged; the pairing with images is not."""
+    train_frames, alphas = np.asarray(train_frames), np.asarray(alphas, np.float64)
+    order = np.random.default_rng([PERMUTATION_STREAM, int(seed), int(epoch)]).permutation(len(train_frames))
+    return dict(zip(train_frames.tolist(), alphas[order].tolist()))
+
+
+def begin_epoch(net, dataset, train_frames, epoch: int) -> None:
+    """Called at the start (or resumption) of every training epoch; draws the permutation of the ``permuted`` mode."""
+    if isinstance(net, FiLMSpotiflow) and net.mode == "permuted" and net._epoch != int(epoch):
+        net._epoch_alpha = permuted_alpha(train_frames, dataset.alpha[np.asarray(train_frames)], net.seed, epoch)
+        net._epoch = int(epoch)
+
+
 def alpha_for(net, dataset, frames) -> list[float]:
-    """The angles given to the model for these frames: the true ones, or the shuffled ones for the control."""
+    """The angles given to the model for these frames, by the wrapper's mode (see MODES)."""
     frames = [int(f) for f in frames]
-    if getattr(net, "shuffled", False):
+    mode = getattr(net, "mode", "true")
+    if mode == "shuffled":
         return shuffled_alpha(frames, tuple(float(a) for a in dataset.cfg["data"]["angles_mrad"]))
+    if mode == "constant":
+        return [net.constant_alpha()] * len(frames)
+    if mode == "permuted" and net.training:
+        if net._epoch_alpha is None:
+            raise RuntimeError("permuted metadata: begin_epoch was not called before the training pass")
+        return [float(net._epoch_alpha[f]) for f in frames]
     return [float(dataset.alpha[f]) for f in frames]
 
 

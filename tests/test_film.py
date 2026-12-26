@@ -51,7 +51,7 @@ def test_fit_identifiers():
     assert M.film_of("A1f") == "true" and M.film_of("A1x") == "shuffled" and M.film_of("A1gf") == "true"
     assert M.flow_loss_of("A1f") == "l1" and M.flow_loss_of("A1gf") == "geodesic" and M.flow_loss_of("A1c") == "cosine"
     assert M.parse_config("A1f") == ("general", False)
-    for bad in ("A1q", "A1cg", "A1fx"):
+    for bad in ("A1q", "A1cg", "A1fx", "A1fk"):
         with pytest.raises(KeyError):
             M.flow_loss_of(bad)
 
@@ -291,3 +291,90 @@ def test_set_coefficients_and_pickle(wrapped, tmp_path):
     torch.save(wrapped, tmp_path / "whole.pt")                    # the hook is a module-level function, so the wrapper pickles
     loaded = torch.load(tmp_path / "whole.pt", weights_only=False)
     assert torch.equal(run(loaded, x, ANGLES)["flow"], run(wrapped, x, ANGLES)["flow"])
+
+
+# ---------------------------------------------------------------------------------------------- metadata modes (A8 study)
+class _Frames:
+    """The two things the metadata functions read from a dataset."""
+    cfg = {"data": {"angles_mrad": [1.0, 2.0, 4.0]}}
+
+    def __init__(self, n=120):
+        import numpy as np
+        self.alpha = np.tile([1.0, 2.0, 4.0], n // 3)
+
+
+def test_metadata_modes(plain):
+    import numpy as np
+    assert M.film_of("A1p") == "permuted" and M.film_of("A1k") == "constant" and M.film_of("A1x") == "shuffled" and M.film_of("A1f") == "true"
+    for bad in ("A1fp", "A1pk", "A1xk"):
+        with pytest.raises(KeyError):
+            M.film_of(bad)
+    ds = _Frames()
+    frames = np.arange(len(ds.alpha))
+    true = ds.alpha.tolist()
+    # permuted: a new pairing every training epoch, the same set of angles, the true angles in validation
+    net = M.build_model("A1p", 0)
+    net.fit_normalization(ds.alpha)
+    net.train()
+    with pytest.raises(RuntimeError, match="begin_epoch"):
+        F.alpha_for(net, ds, [0, 1])
+    F.begin_epoch(net, ds, frames, 0)
+    first = F.alpha_for(net, ds, frames)
+    assert sorted(first) == sorted(true) and first != true
+    assert np.mean(np.array(first) == ds.alpha) < 0.5                       # about one third agree by chance
+    F.begin_epoch(net, ds, frames, 1)
+    second = F.alpha_for(net, ds, frames)
+    assert sorted(second) == sorted(true) and second != first
+    again = M.build_model("A1p", 0)                                          # a resumed fit draws the same permutation for the epoch
+    again.fit_normalization(ds.alpha)
+    again.train()
+    F.begin_epoch(again, ds, frames, 1)
+    assert F.alpha_for(again, ds, frames) == second
+    other = M.build_model("A1p", 1)
+    other.fit_normalization(ds.alpha)
+    other.train()
+    F.begin_epoch(other, ds, frames, 1)
+    assert F.alpha_for(other, ds, frames) != second                          # the seed of the fit enters the generator
+    net.eval()
+    assert F.alpha_for(net, ds, frames) == true                              # validation and inference use the frame's own angle
+    assert F.permuted_alpha(frames, ds.alpha, 0, 1) == dict(zip(frames.tolist(), second))
+    # constant: one value for every image in both modes, standardized log radius 0
+    const = M.build_model("A1k", 0)
+    const.fit_normalization(ds.alpha)
+    for mode in (True, False):
+        const.train(mode)
+        values = F.alpha_for(const, ds, frames[:7])
+        assert len(set(values)) == 1 and abs(values[0] - 2.0) < 1e-5
+    assert float(const.encode(values).abs().max()) < 1e-5
+    perturb_heads(const)
+    with torch.no_grad():
+        g, b = const.coefficients(values)[3]
+    assert torch.equal(g[0], g[6]) and torch.equal(b[0], b[6])
+    # true mode ignores begin_epoch; every mode is the plain model at the start
+    x = images(b=3)
+    with torch.no_grad():
+        expected = plain(x)
+    for config_id in ("A1f", "A1p", "A1k"):
+        fresh = M.build_model(config_id, 0)
+        fresh.fit_normalization(ds.alpha)
+        fresh.eval()
+        F.begin_epoch(fresh, ds, frames, 0)
+        with torch.no_grad():
+            got = F.forward(fresh, x, ds, [0, 1, 2])
+        assert torch.equal(got["flow"], expected["flow"]) and torch.equal(got["heatmaps"][0], expected["heatmaps"][0]), config_id
+    # with trained heads the permuted model gives, in training mode, what the true model gives for the permuted angles
+    a, b_ = M.build_model("A1p", 0), M.build_model("A1f", 0)
+    for m in (a, b_):
+        m.fit_normalization(ds.alpha)
+        perturb_heads(m)
+        m.eval()
+    b_.load_state_dict(a.state_dict())
+    F.begin_epoch(a, ds, frames, 0)
+    a.training = True                                                        # the flag only: BatchNorm layers stay in eval mode for this comparison
+    with torch.no_grad():
+        permuted_out = F.forward(a, x, ds, [0, 1, 2])
+    a.training = False
+    b_.set_alpha(first[:3])
+    with torch.no_grad():
+        direct = b_(x)
+    assert torch.equal(permuted_out["flow"], direct["flow"])

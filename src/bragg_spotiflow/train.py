@@ -175,7 +175,8 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
         if accumulate != 1:
             raise core.StopAndAsk("FiLM fits need accumulate = 1 (the frames of a batch give its metadata).")
         film_info = net.fit_normalization(dataset.alpha[np.asarray(train_frames)]) | {
-            "where": net.where, "shuffled": net.shuffled, "conditioned_layers": len(net.channels),
+            "where": net.where, "shuffled": net.shuffled, "mode": net.mode, "permutation_stream": film_mod.PERMUTATION_STREAM,
+            "permutation_seed": [film_mod.PERMUTATION_STREAM, int(seed), "epoch"], "conditioned_layers": len(net.channels),
             "film_parameters": net.n_film_parameters, "mrad_per_pixel": film_mod.MRAD_PER_PIXEL}
     init_hash = model_mod.state_hash(net)
     optimizer = torch.optim.AdamW((p for p in net.parameters() if p.requires_grad), lr=float(t["lr"]),
@@ -232,6 +233,7 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
     try:
         while state["update"] < total:
             epoch, step = divmod(state["update"], per_epoch)
+            film_mod.begin_epoch(net, dataset, train_frames, epoch)       # permuted-metadata control: a new pairing every epoch
             batches = data.epoch_batches(train_frames, seed, epoch, batch)[step:]
             for raw in data.loader(dataset, batches, cfg["machine"]["workers"]):
                 b = data.unpack(raw, device)

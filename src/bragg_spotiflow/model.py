@@ -23,13 +23,16 @@ CONFIGS = {"A": "general", "B": "synth_complex", "C": None, "D": "fluo_live", "E
 
 # Optional letters after the two characters of a fit identifier (the first two keep their meaning):
 #   c = cosine flow loss, g = geodesic flow loss (default: L1, the package's loss);
-#   f = FiLM conditioning on the calibrated disk radius, x = the same with shuffled metadata (the control).
-SUFFIX_LETTERS = "cgfx"
+#   f = FiLM conditioning on the calibrated disk radius, x = the same with shuffled metadata (the earlier control),
+#   p = FiLM with the training radii permuted anew every epoch (validation with the true radii),
+#   k = FiLM with one constant metadata value for every image.
+SUFFIX_LETTERS = "cgfxpk"
+FILM_MODES = {"f": "true", "x": "shuffled", "p": "permuted", "k": "constant"}
 
 
 def _suffix(config_id: str) -> str:
     suffix = config_id[2:]
-    if any(ch not in SUFFIX_LETTERS for ch in suffix) or ("c" in suffix and "g" in suffix) or ("f" in suffix and "x" in suffix):
+    if any(ch not in SUFFIX_LETTERS for ch in suffix) or ("c" in suffix and "g" in suffix) or sum(ch in FILM_MODES for ch in suffix) > 1:
         raise KeyError(f"unknown fit identifier {config_id!r}")
     return suffix
 
@@ -46,9 +49,9 @@ def flow_loss_of(config_id: str) -> str:
 
 
 def film_of(config_id: str) -> str | None:
-    """``"A1"`` -> None, ``"A1f"`` -> ``"true"`` (FiLM with the frame's own metadata), ``"A1x"`` -> ``"shuffled"``."""
+    """``"A1"`` -> None, ``"A1f"`` -> ``"true"``, ``"A1x"`` -> ``"shuffled"``, ``"A1p"`` -> ``"permuted"``, ``"A1k"`` -> ``"constant"``."""
     suffix = _suffix(config_id)
-    return "true" if "f" in suffix else "shuffled" if "x" in suffix else None
+    return next((mode for letter, mode in FILM_MODES.items() if letter in suffix), None)
 
 
 def flow_error(pred: torch.Tensor, target: torch.Tensor, kind: str, eps: float = 1e-12) -> torch.Tensor:
@@ -91,7 +94,7 @@ def build_model(config_id: str, seed: int):
         torch.random.set_rng_state(generator_state)
     if film_of(config_id) is not None:                  # "A1f", "A1x": the same model inside a FiLM wrapper
         from .film import FiLMSpotiflow
-        model = FiLMSpotiflow(model, where="all", shuffled=film_of(config_id) == "shuffled", seed=seed)
+        model = FiLMSpotiflow(model, where="all", mode=film_of(config_id), seed=seed)
     return model
 
 

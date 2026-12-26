@@ -63,11 +63,11 @@ def load_unresolved(cfg: dict) -> dict | None:
         return {k: data[k] for k in data.files}
 
 
-def config(main_cfg: dict, check_cache: bool = True) -> dict:
+def config(main_cfg: dict, check_cache: bool = True, run: str = RUN) -> dict:
     """The configuration of an A8 run: run folder ``<runs>/a8``, labels linked to ``<runs>/labels_a8_v1``, target cache
     ``<scratch>/a8_v1``, 2 px suppression in the decoder, a kept checkpoint per validated epoch. Checks the A8 data."""
     main = main_cfg["machine"]["runs"]
-    source, sub = main / FOLDER, main / RUN
+    source, sub = main / FOLDER, main / run
     (sub / "stages").mkdir(parents=True, exist_ok=True)
     for name, target in (("audit", main / "audit"), ("split", main / "split"), ("vendor", main / "vendor"), ("labels", source)):
         link = sub / name
