@@ -4,7 +4,7 @@
     python launch/a8c15_check.py
 
 1. Schedule: the learning rate is 1e-4 at the first and 1e-6 at the last update of the 15 epochs.
-2. Identity at the start on 16 real validation frames, eval and train mode: each FiLM mode (true, permuted, constant)
+2. Identity at the start on the 16 frames of the first training batch, eval and train mode: each FiLM mode (true, permuted, constant)
    gives bitwise the output of the plain model; flow of unit length.
 3. Metadata reaching the model: true mode = the frames' angles; permuted mode in training = a permutation with the
    same counts per angle, the true angles in validation; constant mode = one value.
@@ -46,11 +46,11 @@ with core.run_lock(main_cfg):
     ctx = train.make_context(cfg)
     dataset = ctx["dataset"]
     train_frames, val_frames = np.asarray(ctx["train_frames"]), np.asarray(ctx["val_frames"])
-    sub = val_frames[np.linspace(0, len(val_frames) - 1, 16).astype(int)]
+    sub = np.sort(data.epoch_batches(train_frames, 0, 0, 16)[0])       # training frames: the permuted mode has no entry for others in train mode
     b = data.unpack(next(iter(data.loader(dataset, [sub], 0))), device)
     ids = [int(f) for f in b["frame"]]
-    plain = M.build_model("A1", 0).to(device)
     for config_id in ("A1f", "A1p", "A1k"):
+        plain = M.build_model("A1", 0).to(device)                # a fresh plain model each time: a train-mode pass moves its BatchNorm statistics
         net = M.build_model(config_id, 0).to(device)
         net.fit_normalization(dataset.alpha[train_frames])
         F.begin_epoch(net, dataset, train_frames, 0)
@@ -61,8 +61,8 @@ with core.run_lock(main_cfg):
                 want, got = plain(b["img"]), F.forward(net, b["img"], dataset, ids)
             same &= torch.equal(want["flow"], got["flow"]) and all(torch.equal(p, q) for p, q in zip(want["heatmaps"], got["heatmaps"]))
             norm = max(norm, float((got["flow"].norm(dim=1) - 1).abs().max()))
-        check(f"{launcher.NAMES[config_id]}: identity at the start on 16 validation frames (eval and train mode), unit flow", same and norm < 1e-5, f"flow norm error {norm:.1e}")
-        del net
+        check(f"{launcher.NAMES[config_id]}: identity at the start on the 16 frames of the first training batch (eval and train mode), unit flow", same and norm < 1e-5, f"flow norm error {norm:.1e}")
+        del net, plain
     # metadata reaching the model
     batch = [int(f) for f in data.epoch_batches(train_frames, 0, 0, 16)[0]]
     true = [float(dataset.alpha[f]) for f in batch]
@@ -81,7 +81,8 @@ with core.run_lock(main_cfg):
           out["permuted"]["counts_true"] == out["permuted"]["counts_epoch_0"] and 0.31 < out["permuted"]["share_equal_to_true_epoch_0"] < 0.36 and 0.31 < out["permuted"]["share_equal_between_epochs"] < 0.36,
           f"equal to true {out['permuted']['share_equal_to_true_epoch_0']:.3f}, between epochs {out['permuted']['share_equal_between_epochs']:.3f}")
     net.eval()
-    check("permuted mode: validation gets the frames' own angles", F.alpha_for(net, dataset, ids) == [float(dataset.alpha[f]) for f in ids])
+    vids = [int(f) for f in val_frames[:16]]
+    check("permuted mode: validation gets the frames' own angles", F.alpha_for(net, dataset, vids) == [float(dataset.alpha[f]) for f in vids])
     const = M.build_model("A1k", 0)
     const.fit_normalization(dataset.alpha[train_frames])
     out["constant_alpha_mrad"] = const.constant_alpha()
