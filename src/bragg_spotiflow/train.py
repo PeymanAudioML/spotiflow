@@ -18,6 +18,7 @@ os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
+from . import augment as augment_mod  # noqa: E402
 from . import core, data, decode, metrics, split  # noqa: E402
 from . import film as film_mod  # noqa: E402
 from . import model as model_mod  # noqa: E402
@@ -158,6 +159,7 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
     if model_mod.flow_loss_of(config_id) != "l1":       # "A1c", "A1g": another flow loss, common flow errors logged
         loss_kwargs |= {"flow_loss": model_mod.flow_loss_of(config_id), "flow_metrics": True,
                         "sigma": float(cfg["targets"]["sigma"])}
+    aug = model_mod.augment_of(config_id)               # "A1fa": flips and quarter turns of the training frames
     context = context or make_context(cfg)
     manifest, dataset, centres = context["manifest"], context["dataset"], context["centres"]
     train_frames = context["train_frames"] if train_frames is None else train_frames
@@ -199,6 +201,7 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
         core.write_json(folder / "init.json", {"fit": [config_id, seed], "init_state_sha256": init_hash,
                                                "budget": budget, "loss": loss_kwargs, "time": core.utc_now(),
                                                **({"film": film_info} if film_info else {}),
+                                               **({"augmentation": augment_mod.info()} if aug else {}),
                                                "parameters": sum(p.numel() for p in net.parameters()),
                                                "trainable": sum(p.numel() for p in net.parameters()
                                                                 if p.requires_grad)})
@@ -237,6 +240,8 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
             batches = data.epoch_batches(train_frames, seed, epoch, batch)[step:]
             for raw in data.loader(dataset, batches, cfg["machine"]["workers"]):
                 b = data.unpack(raw, device)
+                if aug:                                     # a pure function of (seed, update): the same after a restart
+                    b = augment_mod.apply(b, augment_mod.ops_for(seed, state["update"], len(b["img"])))
                 lr = learning_rate(state["update"], total, float(t["lr"]), float(t["lr_min"]))
                 for group in optimizer.param_groups:
                     group["lr"] = lr

@@ -26,7 +26,8 @@ CONFIGS = {"A": "general", "B": "synth_complex", "C": None, "D": "fluo_live", "E
 #   f = FiLM conditioning on the calibrated disk radius, x = the same with shuffled metadata (the earlier control),
 #   p = FiLM with the training radii permuted anew every epoch (validation with the true radii),
 #   k = FiLM with one constant metadata value for every image.
-SUFFIX_LETTERS = "cgfxpk"
+#   a = training with the 8 flips and quarter turns of the frame (augment.py); combines with the letters above.
+SUFFIX_LETTERS = "cgfxpka"
 FILM_MODES = {"f": "true", "x": "shuffled", "p": "permuted", "k": "constant"}
 
 
@@ -46,6 +47,11 @@ def flow_loss_of(config_id: str) -> str:
     """``"A1"`` -> ``"l1"``, ``"A1c"`` -> ``"cosine"``, ``"A1g"`` -> ``"geodesic"``."""
     suffix = _suffix(config_id)
     return "cosine" if "c" in suffix else "geodesic" if "g" in suffix else "l1"
+
+
+def augment_of(config_id: str) -> bool:
+    """``"A1fa"`` -> True: the fit trains with flips and quarter turns."""
+    return "a" in _suffix(config_id)
 
 
 def film_of(config_id: str) -> str | None:
