@@ -22,6 +22,7 @@ from . import augment as augment_mod  # noqa: E402
 from . import core, data, decode, metrics, split  # noqa: E402
 from . import film as film_mod  # noqa: E402
 from . import model as model_mod  # noqa: E402
+from . import rotation as rotation_mod  # noqa: E402
 
 
 def fit_dir(cfg: dict, config_id: str, seed: int) -> Path:
@@ -163,6 +164,8 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
     context = context or make_context(cfg)
     manifest, dataset, centres = context["manifest"], context["dataset"], context["centres"]
     train_frames = context["train_frames"] if train_frames is None else train_frames
+    rot = model_mod.rotation_of(config_id)              # "A1fr": every training frame turned by its draw of the epoch
+    train_dataset = rotation_mod.RotatedFrameDataset(cfg, manifest, centres, context["unresolved"], seed) if rot else dataset
     val_frames = context["val_frames"] if val_frames is None else val_frames
     batch, epochs, accumulate = int(budget["batch"]), int(budget["epochs"]), int(budget.get("accumulate", 1))
     amp = budget["precision"] == "float16"
@@ -202,6 +205,7 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                                                "budget": budget, "loss": loss_kwargs, "time": core.utc_now(),
                                                **({"film": film_info} if film_info else {}),
                                                **({"augmentation": augment_mod.info()} if aug else {}),
+                                               **({"rotation": rotation_mod.info()} if rot else {}),
                                                "parameters": sum(p.numel() for p in net.parameters()),
                                                "trainable": sum(p.numel() for p in net.parameters()
                                                                 if p.requires_grad)})
@@ -238,7 +242,9 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
             epoch, step = divmod(state["update"], per_epoch)
             film_mod.begin_epoch(net, dataset, train_frames, epoch)       # permuted-metadata control: a new pairing every epoch
             batches = data.epoch_batches(train_frames, seed, epoch, batch)[step:]
-            for raw in data.loader(dataset, batches, cfg["machine"]["workers"]):
+            if rot:
+                train_dataset.epoch = epoch                 # the draws are a pure function of (seed, epoch, frame)
+            for raw in data.loader(train_dataset, batches, cfg["machine"]["workers"]):
                 b = data.unpack(raw, device)
                 if aug:                                     # a pure function of (seed, update): the same after a restart
                     b = augment_mod.apply(b, augment_mod.ops_for(seed, state["update"], len(b["img"])))

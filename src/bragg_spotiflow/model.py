@@ -27,13 +27,14 @@ CONFIGS = {"A": "general", "B": "synth_complex", "C": None, "D": "fluo_live", "E
 #   p = FiLM with the training radii permuted anew every epoch (validation with the true radii),
 #   k = FiLM with one constant metadata value for every image.
 #   a = training with the 8 flips and quarter turns of the frame (augment.py); combines with the letters above.
-SUFFIX_LETTERS = "cgfxpka"
+#   r = training with a turn of arbitrary angle about the beam and an optional mirror (rotation.py).
+SUFFIX_LETTERS = "cgfxpkar"
 FILM_MODES = {"f": "true", "x": "shuffled", "p": "permuted", "k": "constant"}
 
 
 def _suffix(config_id: str) -> str:
     suffix = config_id[2:]
-    if any(ch not in SUFFIX_LETTERS for ch in suffix) or ("c" in suffix and "g" in suffix) or sum(ch in FILM_MODES for ch in suffix) > 1:
+    if any(ch not in SUFFIX_LETTERS for ch in suffix) or ("c" in suffix and "g" in suffix) or ("a" in suffix and "r" in suffix) or sum(ch in FILM_MODES for ch in suffix) > 1:
         raise KeyError(f"unknown fit identifier {config_id!r}")
     return suffix
 
@@ -52,6 +53,11 @@ def flow_loss_of(config_id: str) -> str:
 def augment_of(config_id: str) -> bool:
     """``"A1fa"`` -> True: the fit trains with flips and quarter turns."""
     return "a" in _suffix(config_id)
+
+
+def rotation_of(config_id: str) -> bool:
+    """``"A1fr"`` -> True: the fit trains with turns of arbitrary angle."""
+    return "r" in _suffix(config_id)
 
 
 def film_of(config_id: str) -> str | None:
