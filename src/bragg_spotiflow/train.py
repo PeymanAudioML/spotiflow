@@ -20,6 +20,7 @@ import torch  # noqa: E402
 
 from . import augment as augment_mod  # noqa: E402
 from . import core, data, decode, metrics, split  # noqa: E402
+from . import crop as crop_mod  # noqa: E402
 from . import film as film_mod  # noqa: E402
 from . import model as model_mod  # noqa: E402
 from . import rotation as rotation_mod  # noqa: E402
@@ -161,6 +162,7 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
         loss_kwargs |= {"flow_loss": model_mod.flow_loss_of(config_id), "flow_metrics": True,
                         "sigma": float(cfg["targets"]["sigma"])}
     aug = model_mod.augment_of(config_id)               # "A1fa": flips and quarter turns of the training frames
+    crop = model_mod.crop_of(config_id)                 # "A1fm", "A1fs": 128 or 64 px crops instead of whole frames
     context = context or make_context(cfg)
     manifest, dataset, centres = context["manifest"], context["dataset"], context["centres"]
     train_frames = context["train_frames"] if train_frames is None else train_frames
@@ -206,6 +208,7 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                                                **({"film": film_info} if film_info else {}),
                                                **({"augmentation": augment_mod.info()} if aug else {}),
                                                **({"rotation": rotation_mod.info()} if rot else {}),
+                                               **({"crop": crop_mod.info(crop)} if crop else {}),
                                                "parameters": sum(p.numel() for p in net.parameters()),
                                                "trainable": sum(p.numel() for p in net.parameters()
                                                                 if p.requires_grad)})
@@ -248,6 +251,8 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                 b = data.unpack(raw, device)
                 if aug:                                     # a pure function of (seed, update): the same after a restart
                     b = augment_mod.apply(b, augment_mod.ops_for(seed, state["update"], len(b["img"])))
+                if crop:                                    # every frame replaced by its crops; also a pure function of (seed, update)
+                    b = crop_mod.apply(b, crop_mod.offsets_for(seed, state["update"], len(b["img"]), crop), crop)
                 lr = learning_rate(state["update"], total, float(t["lr"]), float(t["lr_min"]))
                 for group in optimizer.param_groups:
                     group["lr"] = lr
