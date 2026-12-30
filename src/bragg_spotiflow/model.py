@@ -29,7 +29,8 @@ CONFIGS = {"A": "general", "B": "synth_complex", "C": None, "D": "fluo_live", "E
 #   a = training with the 8 flips and quarter turns of the frame (augment.py); combines with the letters above.
 #   r = training with a turn of arbitrary angle about the beam and an optional mirror (rotation.py).
 #   m = training on 128 px crops (medium), s = on 64 px crops (small) of the frame (crop.py).
-SUFFIX_LETTERS = "cgfxpkarms"
+#   h = HRFormer-T backbone at full resolution in place of the U-Net (hrformer.py); only with the random arm ("C").
+SUFFIX_LETTERS = "cgfxpkarmsh"
 FILM_MODES = {"f": "true", "x": "shuffled", "p": "permuted", "k": "constant"}
 
 
@@ -67,6 +68,15 @@ def crop_of(config_id: str) -> int | None:
     return next((size for letter, size in SIZES.items() if letter in _suffix(config_id)), None)
 
 
+def backbone_of(config_id: str) -> str:
+    """``"A1f"`` -> ``"unet"``, ``"C1hf"`` -> ``"hrformer"``: the backbone under the Spotiflow heads."""
+    if "h" not in _suffix(config_id):
+        return "unet"
+    if parse_config(config_id)[0] is not None:
+        raise KeyError(f"{config_id!r}: the HRFormer backbone has no pretrained weights; use the random arm, for example 'C1hf'")
+    return "hrformer"
+
+
 def film_of(config_id: str) -> str | None:
     """``"A1"`` -> None, ``"A1f"`` -> ``"true"``, ``"A1x"`` -> ``"shuffled"``, ``"A1p"`` -> ``"permuted"``, ``"A1k"`` -> ``"constant"``."""
     suffix = _suffix(config_id)
@@ -100,7 +110,13 @@ def flow_error(pred: torch.Tensor, target: torch.Tensor, kind: str, eps: float =
 
 def build_model(config_id: str, seed: int):
     """The initial model of a fit. The random arm is seeded by ``seed`` alone, so C1 and C2 of one seed start from the
-    same state; pretrained arms start from the checkpoint whatever the seed."""
+    same state; pretrained arms start from the checkpoint whatever the seed. The generators of the CPU and of every
+    GPU are left as they were (``torch.manual_seed`` also reseeds the GPU generators)."""
+    with torch.random.fork_rng():
+        return _build_model(config_id, seed)
+
+
+def _build_model(config_id: str, seed: int):
     from spotiflow.model import Spotiflow
     name, _ = parse_config(config_id)
     if name is not None:
@@ -111,6 +127,9 @@ def build_model(config_id: str, seed: int):
         torch.manual_seed(1_000_003 + int(seed))        # initialization stream, separate from the sampling stream
         model = Spotiflow(copy.deepcopy(reference.config))
         torch.random.set_rng_state(generator_state)
+    if backbone_of(config_id) == "hrformer":            # "C1h...": the U-Net and its heatmap heads replaced; flow head kept
+        from . import hrformer
+        hrformer.install(model, seed)
     if film_of(config_id) is not None:                  # "A1f", "A1x": the same model inside a FiLM wrapper
         from .film import FiLMSpotiflow
         model = FiLMSpotiflow(model, where="all", mode=film_of(config_id), seed=seed)

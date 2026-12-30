@@ -40,11 +40,16 @@ def disk_radius_px(alpha_mrad):
     return alpha_mrad / MRAD_PER_PIXEL
 
 
-def backbone_norm_layers(net, where: str = "all") -> list[nn.BatchNorm2d]:
-    """The BatchNorm layers of the U-Net backbone, in forward order: encoder levels, middle block, decoder levels."""
+def backbone_norm_layers(net, where: str = "all") -> list[nn.Module]:
+    """The normalization layers that FiLM conditions, in forward order. U-Net: its BatchNorm layers (encoder levels,
+    middle block, decoder levels). A backbone that lists its own sites in ``film_layers()`` (hrformer.py) gives those."""
     if where not in PLACES:
         raise ValueError(f"where must be one of {PLACES}")
     backbone = net._backbone
+    if hasattr(backbone, "film_layers"):
+        if where != "all":
+            raise ValueError(f"{type(backbone).__name__} has one set of FiLM sites; where must be 'all'")
+        return list(backbone.film_layers())
     parts = {"encoder": backbone.down_blocks, "bottleneck": backbone.middle, "decoder": backbone.up_blocks}
     chosen = parts.values() if where == "all" else [parts[where]]
     return [m for part in chosen for m in part.modules() if isinstance(m, nn.BatchNorm2d)]

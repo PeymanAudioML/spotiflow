@@ -110,6 +110,34 @@ def validate(cfg: dict, net, val_frames, dataset, group_index, n_groups, centres
     return out
 
 
+def split_parts(b: dict, accumulate: int) -> list[dict]:
+    """The frames of a batch in ``accumulate`` interleaved parts whose gradients are summed before one optimizer step
+    (image ``i`` goes to part ``i % accumulate``). With ``accumulate = 1`` the batch itself. A batch with fewer frames
+    than parts gives fewer parts."""
+    if accumulate == 1:
+        return [b]
+    parts = [{k: ([x[i::accumulate] for x in v] if isinstance(v, list) else v[i::accumulate]) for k, v in b.items()}
+             for i in range(accumulate)]
+    return [p for p in parts if len(p["img"])]
+
+
+def part_terms(terms: dict, part: dict, whole: dict) -> dict:
+    """The loss terms of one part of a step, rescaled so that the parts add up to the loss of the whole step.
+
+    Every term of :func:`model.spotiflow_loss` is a mean over the supervised entries of its level. For a part, that
+    mean times (supervised entries of the part / supervised entries of the whole step, at that level) is the part's
+    sum divided by the step's denominator. Summed over the parts this is the mean over the whole step, whatever the
+    masks of the frames are; the gradients add up the same way. Soft Dice is not a mean over entries and is refused."""
+    levels = sum(key.startswith("heatmap_lv") for key in terms)
+    if float(terms.get("dice", 0.0)) != 0.0:
+        raise core.StopAndAsk("A step cannot be passed in parts with the Soft Dice term.")
+    ratios = [p.sum() / w.sum().clamp_min(1) for p, w in zip(model_mod.level_masks(part["valid"], levels), model_mod.level_masks(whole["valid"], levels))]
+    out = {f"heatmap_lv{lv}": terms[f"heatmap_lv{lv}"] * ratios[lv] for lv in range(levels)}
+    out["flow"] = terms["flow"] * ratios[0]
+    out["loss"] = sum(out.values())
+    return out
+
+
 def _rng_state() -> dict:
     return {"python": random.getstate(), "numpy": np.random.get_state(), "torch": torch.random.get_rng_state(),
             "cuda": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None}
@@ -179,8 +207,6 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
     net.train()
     film_info = None
     if isinstance(net, film_mod.FiLMSpotiflow):         # metadata statistics from the training frames only
-        if accumulate != 1:
-            raise core.StopAndAsk("FiLM fits need accumulate = 1 (the frames of a batch give its metadata).")
         film_info = net.fit_normalization(dataset.alpha[np.asarray(train_frames)]) | {
             "where": net.where, "shuffled": net.shuffled, "mode": net.mode, "permutation_stream": film_mod.PERMUTATION_STREAM,
             "permutation_seed": [film_mod.PERMUTATION_STREAM, int(seed), "epoch"], "conditioned_layers": len(net.channels),
@@ -191,10 +217,17 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
     scaler = torch.amp.GradScaler("cuda", enabled=amp)
     state = {"update": 0, "best": {"irap": -1.0, "epoch": None}, "history": {"train": [], "val": []},
              "train_seconds": 0.0, "init_hash": init_hash}
+    # A fit with another backbone than the U-Net stores what is needed to rebuild it: the description of the backbone,
+    # its FiLM sites and the code revision. ``build_model(*checkpoint["fit"])`` rebuilds the model for strict loading.
+    architecture = {}
+    if model_mod.backbone_of(config_id) == "hrformer":
+        architecture = {"architecture": {"backbone": _hrformer_info(), "film_site_channels": list(getattr(net, "channels", [])), "commit": core.git_commit()}}
     checkpoint = load_checkpoint(folder)
     if checkpoint is not None:
         if checkpoint["fit"] != [config_id, seed] or checkpoint["budget"] != budget:
             raise core.StopAndAsk(f"{folder} holds a checkpoint of another fit or budget; not overwriting it.")
+        if architecture and checkpoint.get("architecture", {}).get("backbone") != architecture["architecture"]["backbone"]:
+            raise core.StopAndAsk(f"{folder} holds a checkpoint of another backbone description than this code builds.")
         net.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
         scaler.load_state_dict(checkpoint["scaler"])
@@ -209,6 +242,7 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                                                **({"augmentation": augment_mod.info()} if aug else {}),
                                                **({"rotation": rotation_mod.info()} if rot else {}),
                                                **({"crop": crop_mod.info(crop)} if crop else {}),
+                                               **({"backbone": _hrformer_info()} if model_mod.backbone_of(config_id) == "hrformer" else {}),
                                                "parameters": sum(p.numel() for p in net.parameters()),
                                                "trainable": sum(p.numel() for p in net.parameters()
                                                                 if p.requires_grad)})
@@ -231,7 +265,7 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
     def checkpoint_now():
         save_checkpoint(folder, {"fit": [config_id, seed], "budget": budget, "model": net.state_dict(),
                                  "optimizer": optimizer.state_dict(), "scaler": scaler.state_dict(),
-                                 "rng": _rng_state(), "state": state, "time": core.utc_now()})
+                                 "rng": _rng_state(), "state": state, "time": core.utc_now(), **architecture})
         core.write_json(folder / "history.json", state["history"])
 
     beat = watchdog.beat if watchdog else (lambda: None)
@@ -256,19 +290,18 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                 lr = learning_rate(state["update"], total, float(t["lr"]), float(t["lr_min"]))
                 for group in optimizer.param_groups:
                     group["lr"] = lr
-                parts = [b] if accumulate == 1 else [
-                    {k: ([x[i::accumulate] for x in v] if isinstance(v, list) else v[i::accumulate])
-                     for k, v in b.items() if k != "frame"} for i in range(accumulate)]
+                parts = split_parts(b, accumulate)          # each part keeps its own frame ids (FiLM metadata)
                 optimizer.zero_grad(set_to_none=True)
                 terms_sum = {}
                 for part in parts:
                     with torch.autocast("cuda", dtype=torch.float16, enabled=amp):
-                        out = film_mod.forward(net, part["img"], dataset, b["frame"]) if film_info else net(part["img"])
+                        out = film_mod.forward(net, part["img"], dataset, part["frame"]) if film_info else net(part["img"])
                     terms = model_mod.spotiflow_loss(out, part, **loss_kwargs)
-                    share = len(part["img"]) / len(b["img"])
-                    scaler.scale(terms["loss"] * share).backward()
+                    if accumulate != 1:                     # each term: sum over the part / entries of the whole step
+                        terms = part_terms(terms, part, b)
+                    scaler.scale(terms["loss"]).backward()
                     for key, value in terms.items():
-                        terms_sum[key] = terms_sum.get(key, 0.0) + float(value.detach()) * share
+                        terms_sum[key] = terms_sum.get(key, 0.0) + float(value.detach())
                 if not np.isfinite(terms_sum["loss"]):
                     raise FloatingPointError(f"non-finite loss at update {state['update']}: {terms_sum}")
                 scaler.step(optimizer)
@@ -350,6 +383,11 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
 
 
 ORDER_SEED_BASE = 2_000_003
+
+
+def _hrformer_info() -> dict:
+    from . import hrformer
+    return hrformer.info()
 
 
 def _eta(seconds: float) -> str:
