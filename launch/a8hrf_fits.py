@@ -33,7 +33,10 @@ from bragg_spotiflow import a8, core  # noqa: E402
 
 RUN = "a8hrf"
 EPOCHS = 15
-FITS = (("C1fr", 0), ("C1hfr", 0))
+# Order of the fits: the control first unless A8HRF_FIRST=C1hfr (Peyman, 30 December 2026: HRFormer first). A fit that
+# is done is skipped, so the order can be changed between starts; the fits themselves do not depend on it.
+FIRST = os.environ.get("A8HRF_FIRST", "C1fr")
+FITS = tuple(sorted((("C1fr", 0), ("C1hfr", 0)), key=lambda fit: fit[0] != FIRST))
 NAMES = {"C1fr": "A8_unet_scratch_film_rot_s0", "C1hfr": "A8_hrformer_film_rot_s0"}
 PARTS = {"float32": 8, "float16": 4}          # parts of a 16-frame step for the HRFormer fit, by precision
 
@@ -44,6 +47,8 @@ def configuration():
     main_cfg = core.load_config("ec2")
     cfg = a8.config(main_cfg, run=RUN)
     cfg["train"]["validate_every"] = 1
+    if FIRST not in NAMES:
+        raise core.StopAndAsk(f"A8HRF_FIRST must be one of {tuple(NAMES)}, not {FIRST!r}")
     precision = os.environ.get("A8HRF_PRECISION", "float32")
     if precision not in PARTS:
         raise core.StopAndAsk(f"A8HRF_PRECISION must be one of {tuple(PARTS)}, not {precision!r}")
