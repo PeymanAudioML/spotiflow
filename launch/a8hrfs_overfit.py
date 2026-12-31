@@ -1,13 +1,15 @@
 #!/usr/bin/env python
-"""Is the slow overfit of HRFormer-S with one frame per part due to the one-frame parts or to the size of the network?
+"""The overfit test of the pre-fit check alone, for one fit: 8 fixed training frames, 200 updates, one frame per part.
 
-    python launch/a8hrfs_parts_diagnostic.py
+    python launch/a8hrfs_overfit.py <fit>          # e.g. C1hwf, C1hwfi, C1hf
 
-The pre-fit check of 31 December 2026 recovered 46% of the peaks of 8 training frames after 200 updates with
-HRFormer-S and 8 parts of 1 frame; HRFormer-T with 4 parts of 2 frames had recovered 91% (check of run a8hrf). This
-script repeats the test of that check with HRFormer-T (``C1hf``) and 8 parts of 1 frame: the same 8 frames, the same
-200 updates at the learning rate of the start of a fit. Near 91%: the parts are not the cause. Far below: they are.
-Writes ``<runs>/a8hrfs/parts_diagnostic.json``. GPU, about 12 minutes; takes the run lock.
+It is the sixth step of launch/a8hrfs_check.py without the rest: 8 fixed training frames (all three angles), 200
+updates at the learning rate of the start of a fit, each step passed as 8 parts of 1 frame, validation on the same
+frames every 25 updates. Used to compare variants of the backbone quickly (about 18 minutes for HRFormer-S, 12 for
+HRFormer-T). Writes ``<runs>/a8hrfs2/overfit_<fit>.json``. GPU; takes the run lock.
+
+Earlier results of this test: HRFormer-S with BatchNorm in the flow head (commit c7055a0) 46% of the peaks, IR-AP
+0.296 at update 200; HRFormer-T with 8 parts of 1 frame 87%, 0.894; with 4 parts of 2 frames 91%, 0.929; U-Net 97%.
 """
 import copy
 import shutil
@@ -27,7 +29,9 @@ from bragg_spotiflow import core, data, metrics, train  # noqa: E402
 from bragg_spotiflow import film as F  # noqa: E402
 from bragg_spotiflow import model as M  # noqa: E402
 
-FIT = "C1hf"
+if len(sys.argv) != 2 or M.backbone_of(sys.argv[1]) != "hrformer":
+    sys.exit("usage: python launch/a8hrfs_overfit.py <HRFormer fit>")
+FIT = sys.argv[1]
 main_cfg, cfg, _, budgets = launcher.configuration()
 budget, runs, device = budgets["C1hwf"], cfg["machine"]["runs"], torch.device("cuda")
 used = int(subprocess.check_output(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"]).decode().split()[0])
@@ -44,7 +48,7 @@ with core.run_lock(main_cfg):
     small = copy.deepcopy(cfg)
     small["train"]["validate_every"] = 25
     small["keep_validation_checkpoints"] = False
-    folder = runs / "checks" / f"parts_diagnostic_{FIT}"
+    folder = runs / "checks" / f"overfit_only_{FIT}"
     shutil.rmtree(folder, ignore_errors=True)
     updates = int(budget["updates_per_fit"])
     b8 = dict(budget, batch=8, epochs=updates, accumulate=8, updates_per_epoch=1, updates_per_fit=updates)
@@ -68,6 +72,6 @@ with core.run_lock(main_cfg):
            "loss_evaluation_mode": modes["evaluation"], "loss_training_mode": modes["training"], "commit": core.git_commit(), "time": core.utc_now()}
     del net
     shutil.rmtree(folder, ignore_errors=True)
-    core.write_json(runs / "parts_diagnostic.json", out)
-    print(f"HRFormer-T, 8 parts of 1 frame: {100 * out['recall_with_as_many_detections_as_peaks']:.0f}% of {out['labelled_peaks']} peaks, median error {out['median_position_error_px']:.2f} px; "
+    core.write_json(runs / f"overfit_{FIT}.json", out)
+    print(f"{FIT}, 8 parts of 1 frame: {100 * out['recall_with_as_many_detections_as_peaks']:.0f}% of {out['labelled_peaks']} peaks, median error {out['median_position_error_px']:.2f} px; "
           f"IR-AP by update {dict((k, round(v, 3)) for k, v in out['irap_by_update'].items())}; loss evaluation mode {modes['evaluation']:.3f}, training mode {modes['training']:.3f}")

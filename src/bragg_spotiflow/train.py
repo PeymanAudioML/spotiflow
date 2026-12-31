@@ -252,9 +252,9 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
         if checkpoint["fit"] != [config_id, seed] or checkpoint["budget"] != budget:
             raise core.StopAndAsk(f"{folder} holds a checkpoint of another fit or budget; not overwriting it.")
         if architecture and checkpoint.get("architecture", {}).get("backbone") != architecture["architecture"]["backbone"]:
-            raise core.StopAndAsk(f"{folder} holds a checkpoint of another backbone description than this code builds. "
-                                  "For an HRFormer-S fit trained before 31 December 2026 (BatchNorm in the flow head): "
-                                  "launch/a8hrfs_migrate.py.")
+            raise core.StopAndAsk(f"{folder} holds a checkpoint of another backbone description than this code builds "
+                                  "(the fits of runs a8hrf and a8hrfs, trained before the corrections of 31 December 2026, "
+                                  "belong to the commits cec6b56 and c7055a0).")
         net.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
         scaler.load_state_dict(checkpoint["scaler"])
@@ -440,10 +440,10 @@ ORDER_SEED_BASE = 2_000_003
 
 
 def _hrformer_info(config_id: str) -> dict:
-    """The description of the fit's own backbone (HRFormer-T or HRFormer-S), as stored in ``init.json`` and in every
-    checkpoint. For HRFormer-T it is the description the fits of run a8hrf stored, so their checkpoints still resume."""
+    """The description of the fit's own backbone (variant and normalization), as stored in ``init.json`` and in every
+    checkpoint."""
     from . import hrformer
-    return hrformer.info(model_mod.variant_of(config_id))
+    return hrformer.info(model_mod.variant_of(config_id), model_mod.norm_of(config_id))
 
 
 def _eta(seconds: float) -> str:

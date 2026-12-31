@@ -35,13 +35,15 @@ CONFIGS = {"A": "general", "B": "synth_complex", "C": None, "D": "fluo_live", "E
 #       only with the random arm ("C").
 #   w = the wider and deeper variant, HRFormer-S, in place of HRFormer-T; only together with "h" ("C1hwf").
 #       ("s" is taken by the 64 px crops, and "b" would read as HRFormer-B, which this code does not have.)
-SUFFIX_LETTERS = "cgfxpkarmshw"
+#   i = the HRFormer backbone normalizes every channel by itself (one channel per group, hrformer.py "channel")
+#       instead of in groups of at least 8 channels; only together with "h" ("C1hwfi").
+SUFFIX_LETTERS = "cgfxpkarmshwi"
 FILM_MODES = {"f": "true", "x": "shuffled", "p": "permuted", "k": "constant"}
 
 
 def _suffix(config_id: str) -> str:
     suffix = config_id[2:]
-    if any(ch not in SUFFIX_LETTERS for ch in suffix) or ("c" in suffix and "g" in suffix) or ("a" in suffix and "r" in suffix) or ("m" in suffix and "s" in suffix) or sum(ch in FILM_MODES for ch in suffix) > 1 or ("w" in suffix and "h" not in suffix):
+    if any(ch not in SUFFIX_LETTERS for ch in suffix) or ("c" in suffix and "g" in suffix) or ("a" in suffix and "r" in suffix) or ("m" in suffix and "s" in suffix) or sum(ch in FILM_MODES for ch in suffix) > 1 or (("w" in suffix or "i" in suffix) and "h" not in suffix):
         raise KeyError(f"unknown fit identifier {config_id!r}")
     return suffix
 
@@ -87,6 +89,13 @@ def variant_of(config_id: str) -> str | None:
     if backbone_of(config_id) != "hrformer":
         return None
     return "small" if "w" in _suffix(config_id) else "tiny"
+
+
+def norm_of(config_id: str) -> str | None:
+    """``"A1f"`` -> None, ``"C1hwf"`` -> ``"group"``, ``"C1hwfi"`` -> ``"channel"``: the normalization of the HRFormer backbone."""
+    if backbone_of(config_id) != "hrformer":
+        return None
+    return "channel" if "i" in _suffix(config_id) else "group"
 
 
 def film_of(config_id: str) -> str | None:
@@ -141,7 +150,7 @@ def _build_model(config_id: str, seed: int):
         torch.random.set_rng_state(generator_state)
     if backbone_of(config_id) == "hrformer":            # "C1h...": the U-Net and its heatmap heads replaced; flow head kept
         from . import hrformer
-        hrformer.install(model, seed, variant=variant_of(config_id))
+        hrformer.install(model, seed, variant=variant_of(config_id), norm=norm_of(config_id))
     if film_of(config_id) is not None:                  # "A1f", "A1x": the same model inside a FiLM wrapper
         from .film import FiLMSpotiflow
         model = FiLMSpotiflow(model, where="all", mode=film_of(config_id), seed=seed)

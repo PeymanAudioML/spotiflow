@@ -3,9 +3,9 @@
 HRFormer (Yuan et al., NeurIPS 2021) keeps a full-resolution branch through the whole network, adds coarser branches
 step by step, and exchanges information between all branches after every module. Its blocks are local-window
 self-attention followed by a feed-forward part with a 3 x 3 depthwise convolution. This file restates the official
-backbone (github.com/HRNet/HRFormer, commit 1245b88, ``pose/mmpose/models/backbones/hrt.py`` with the settings of
-``cls/configs/hrt/hrt_tiny.yaml`` or ``hrt_small.yaml``, see :data:`VARIANTS`) in plain PyTorch, because the official
-code needs mmcv and mmpose.
+backbone (github.com/HRNet/HRFormer, commit 1245b88, ``pose/mmpose/models/backbones/hrt.py`` and the modules it imports,
+with the settings of ``cls/configs/hrt/hrt_tiny.yaml`` or ``hrt_small.yaml``, see :data:`VARIANTS`) in plain PyTorch,
+because the official code needs mmcv and mmpose.
 
 What Spotiflow needs from a backbone is a list of feature maps, finest first, and their widths in
 ``out_channels_list``: the heatmap processor builds one head per map and the flow head reads the first map. The U-Net
@@ -23,17 +23,19 @@ trained ones, at the widths of the U-Net's first four outputs, so the heads have
 Differences from the official code, all deliberate:
 
 * stem strides 1 and 1, one input channel, all four branches returned;
-* GroupNorm where the official code has BatchNorm (a full-resolution frame leaves room for 1 to 4 frames per step on a
-  16 GB GPU, too few for batch statistics); ``norm="batch"`` restores BatchNorm. Known side effect (review of 31
-  December 2026, effect on the detector not measured): a group of 8 or more channels is centred as a whole, so the
-  constant offsets that the feed-forward part gives its channels (it ends in a GELU) stay in the features, where
-  BatchNorm would remove them channel by channel;
-* the frame is padded to a multiple of the 7 px window at the bottom and the right only, and padded positions are
-  masked as attention keys (the official code pads on both sides and without a mask). The last window of a branch
-  therefore holds fewer real rows and columns than the others (4 of 7 at 256 px, 2 at 128, 1 at 64, 4 at 32);
+* no BatchNorm. A full-resolution frame leaves room for one to four frames per pass on a 16 GB GPU, too few for
+  batch statistics, so every normalization works frame by frame (``norm``):
+
+  - ``"group"``: GroupNorm with at least 8 channels per group. A group is centred as a whole, so the constant
+    offsets that the feed-forward part gives its channels (it ends in a GELU) differ between channels and stay in the
+    features (review of 31 December 2026);
+  - ``"channel"``: GroupNorm with one channel per group. On one frame this is what BatchNorm computes in training
+    mode: every channel is centred and scaled by itself, as in the official network;
+  - ``"batch"``: BatchNorm, for tests only;
 * the relative position bias is added to the attention scores, as in the paper (the pose file of the cited commit has
   that addition commented out);
-* the pre-normalization of the transformer blocks uses eps 1e-5 (official: 1e-6);
+* the frame is padded to a multiple of the 7 px window on both sides as in the official code (the smaller half
+  first), and the padded positions are masked as attention keys (the official code pads without a mask);
 * coarse branches are brought to a finer grid by repeated 2 x bilinear steps written with slices; one step equals
   ``F.interpolate(scale_factor=2, mode="bilinear", align_corners=False)`` and has a deterministic gradient on the GPU.
   Two or three steps keep the position and the sum of a feature but are smoother than one 4 x or 8 x interpolation
@@ -42,13 +44,15 @@ Differences from the official code, all deliberate:
   branches as they are);
 * no stochastic depth; convolutions keep PyTorch's default initialization, the attention layers and the position bias
   start from a truncated normal distribution (0.02);
-* HRFormer-S only: the flow head of the Spotiflow model is normalized frame by frame (:func:`per_frame_flow_head`).
-  The package's flow head has two BatchNorm layers. HRFormer-S needs the whole GPU for one frame, so a step is passed
-  one frame at a time: those layers then normalize every training frame by its own statistics, while at validation
-  they would use running averages that are dominated by the last few training frames. A GroupNorm with one channel
-  per group computes the same numbers as BatchNorm on a single frame, in training and in evaluation alike, so the
-  trained weights keep their meaning and validation sees what training saw. HRFormer-T keeps the BatchNorm layers
-  (its fits pass two frames at a time).
+* the flow head of the Spotiflow model is normalized frame by frame (:func:`per_frame_flow_head`). The package's flow
+  head has two BatchNorm layers. Under this backbone a step is passed in parts of one or two frames, so those layers
+  would normalize training frames by the statistics of the part, and validation frames by running averages that are
+  dominated by the last few training frames. A GroupNorm with one channel per group computes on every frame, in
+  training and in evaluation, what BatchNorm computes on a single frame in training.
+
+Fits trained before these corrections (bottom-right padding, eps 1e-5, BatchNorm in the flow head: runs ``a8hrf`` and
+``a8hrfs``) belong to the commits ``cec6b56`` and ``c7055a0``; their checkpoints are refused by this code
+(:func:`info` differs).
 
 FiLM: the two pre-normalization layers of every transformer block are :class:`LayerNorm2d` modules on ``(B, C, H, W)``
 maps. :meth:`HRFormerBackbone.film_layers` lists them, and ``film.FiLMSpotiflow`` conditions them exactly as it
@@ -61,9 +65,7 @@ import torch.nn.functional as F
 
 VARIANTS = {"tiny": {"channels": (18, 36, 72, 144), "modules": (1, 3, 2)},
             "small": {"channels": (32, 64, 128, 256), "modules": (1, 4, 2)}}
-# Normalization of the Spotiflow flow head under each variant: the package's BatchNorm, or one frame at a time.
-FLOW_NORM = {"tiny": "batch", "small": "frame"}
-FLOW_STATISTICS = ("running_mean", "running_var", "num_batches_tracked")      # buffers that only BatchNorm has
+NORMS = ("group", "channel", "batch")     # see the module text; "batch" is for tests
 HEADS = (1, 2, 4, 8)             # attention heads per branch
 WINDOW = 7                       # side of the attention window, pixels of the branch
 MLP_RATIO = 4                    # width of the feed-forward part relative to the branch
@@ -82,15 +84,17 @@ def groups_for(channels: int) -> int:
 def make_norm(channels: int, kind: str) -> nn.Module:
     if kind == "group":
         return nn.GroupNorm(groups_for(channels), channels)
+    if kind == "channel":
+        return nn.GroupNorm(channels, channels)
     if kind == "batch":
         return nn.BatchNorm2d(channels)
-    raise ValueError(f"norm must be 'group' or 'batch', not {kind!r}")
+    raise ValueError(f"norm must be one of {NORMS}, not {kind!r}")
 
 
 class LayerNorm2d(nn.Module):
     """Layer normalization over the channels of every position of a ``(B, C, H, W)`` map."""
 
-    def __init__(self, channels: int, eps: float = 1e-5):
+    def __init__(self, channels: int, eps: float = 1e-6):               # eps of the official transformer blocks
         super().__init__()
         self.num_features, self.eps = channels, eps
         self.weight, self.bias = nn.Parameter(torch.ones(channels)), nn.Parameter(torch.zeros(channels))
@@ -142,10 +146,17 @@ class Bottleneck(nn.Module):
         return F.relu(self.body(x) + self.shortcut(x))
 
 
+def window_padding(size: int, window: int = WINDOW) -> tuple[int, int]:
+    """Positions added before and after a side of ``size`` to reach a multiple of ``window``: the smaller half first,
+    as ``PadBlock.pad_if_needed`` of the official code (256 -> 1 and 2, 128 -> 2 and 3, 64 -> 3 and 3, 32 -> 1 and 2)."""
+    pad = (-size) % window
+    return pad // 2, pad - pad // 2
+
+
 def pad_to_window(x: torch.Tensor, window: int = WINDOW) -> torch.Tensor:
-    """``(B, H, W, C)`` padded with zeros at the bottom and the right to multiples of ``window``."""
+    """``(B, H, W, C)`` padded with zeros on both sides (:func:`window_padding`) to multiples of ``window``."""
     h, w = x.shape[1:3]
-    return F.pad(x, (0, 0, 0, (-w) % window, 0, (-h) % window))
+    return F.pad(x, (0, 0, *window_padding(w, window), *window_padding(h, window)))
 
 
 def to_windows(x: torch.Tensor, window: int = WINDOW) -> torch.Tensor:
@@ -183,13 +194,14 @@ class WindowAttention(nn.Module):
         q, k, v = self.qkv(tokens).reshape(n, WINDOW * WINDOW, 3, self.heads, d).permute(2, 0, 3, 1, 4).unbind(0)
         scores = (q * d ** -0.5) @ k.transpose(-2, -1)                        # (windows, heads, 49, 49)
         scores = scores + self.position_bias[self.position_index].permute(2, 0, 1)
+        top, left = window_padding(h)[0], window_padding(w)[0]
         if (hp, wp) != (h, w):                                               # mask the padded positions as keys
             real = torch.zeros(1, hp, wp, 1, dtype=torch.bool, device=x.device)
-            real[:, :h, :w] = True
+            real[:, top:top + h, left:left + w] = True
             real = to_windows(real)[:, :, 0].repeat(b, 1)                    # (windows, 49)
             scores = scores.masked_fill(~real[:, None, None, :], float("-inf"))
         out = (scores.softmax(-1) @ v).transpose(1, 2).reshape(n, WINDOW * WINDOW, c)
-        out = from_windows(self.proj(out), b, hp, wp)[:, :h, :w]
+        out = from_windows(self.proj(out), b, hp, wp)[:, top:top + h, left:left + w]
         return out.permute(0, 3, 1, 2)
 
 
@@ -249,6 +261,8 @@ class HRFormerBackbone(nn.Module):
         super().__init__()
         if variant not in VARIANTS:
             raise ValueError(f"variant must be one of {tuple(VARIANTS)}")
+        if norm not in NORMS:
+            raise ValueError(f"norm must be one of {NORMS}, not {norm!r}")
         ch, modules = VARIANTS[variant]["channels"], VARIANTS[variant]["modules"]
         self.variant, self.norm = variant, norm
         self.stem = nn.Sequential(conv_norm(in_channels, STEM, 3, norm), conv_norm(STEM, STEM, 3, norm))
@@ -294,9 +308,9 @@ class HRFormerBackbone(nn.Module):
 
 def install(net, seed: int, variant: str = "tiny", norm: str = "group"):
     """Replace the U-Net of a Spotiflow model by an HRFormer backbone and rebuild the heatmap processor for its four
-    maps. The flow head, the configuration and the forward pass of the Spotiflow model are kept; for HRFormer-S the
-    flow head is normalized frame by frame (:data:`FLOW_NORM`). The new parts are initialized from their own stream,
-    a function of ``seed`` alone."""
+    maps. The flow head, the configuration and the forward pass of the Spotiflow model are kept; the flow head is
+    normalized frame by frame (:func:`per_frame_flow_head`). The new parts are initialized from their own stream, a
+    function of ``seed`` alone."""
     from spotiflow.model.post import MultiHeadProcessor
     if net.config.mode != "slim" or net.config.is_3d:
         raise ValueError("the HRFormer backbone is written for the 2-D Spotiflow model in slim mode")
@@ -307,8 +321,7 @@ def install(net, seed: int, variant: str = "tiny", norm: str = "group"):
                                   kernel_sizes=net.config.kernel_sizes, initial_fmaps=net.config.initial_fmaps,
                                   use_slim_mode=True, is_3d=False)
     net._backbone, net._post = backbone, post
-    if FLOW_NORM[variant] == "frame":
-        per_frame_flow_head(net)
+    per_frame_flow_head(net)
     return net
 
 
@@ -317,8 +330,8 @@ def per_frame_flow_head(net) -> list[str]:
     bias and eps. Returns the names of the replaced layers.
 
     On a single frame the two compute the same numbers in training mode (mean and biased variance over the positions
-    of each channel). The new layer does so in evaluation mode too and has no running statistics. Names and order of
-    the parameters are unchanged, so an optimizer state made for the BatchNorm layers still fits."""
+    of each channel). The new layer does so in evaluation mode too, for every frame of a pass, and has no running
+    statistics. Names and order of the parameters are unchanged."""
     replaced = []
     for name, layer in list(net._flow.named_children()):
         if isinstance(layer, nn.BatchNorm2d):
@@ -331,19 +344,15 @@ def per_frame_flow_head(net) -> list[str]:
     return replaced
 
 
-def drop_flow_head_statistics(state: dict) -> dict:
-    """A state dict of a model whose flow head had BatchNorm layers, without their running statistics: what a model
-    with :func:`per_frame_flow_head` loads strictly. A state dict without such entries is returned unchanged."""
-    return {k: v for k, v in state.items() if not ("_flow." in k and k.rsplit(".", 1)[-1] in FLOW_STATISTICS)}
-
-
 def info(variant: str = "tiny", norm: str = "group") -> dict:
+    """What a fit stores about its backbone in ``init.json`` and in every checkpoint; a resume compares it."""
     v = VARIANTS[variant]
     return {"backbone": f"HRFormer-{variant}", "source": "HRNet/HRFormer@1245b88, pose/mmpose/models/backbones/hrt.py, restated in PyTorch",
             "stem_strides": [1, 1], "branch_channels": list(v["channels"]), "modules_stage_2_to_4": list(v["modules"]), "blocks_per_branch": BLOCKS,
-            "attention_heads": list(HEADS), "window_px": WINDOW, "mlp_ratio": MLP_RATIO, "normalization": norm, "output_widths": list(OUT_WIDTHS), "output_projection": "1 x 1 convolution, normalization, ReLU", "feed_forward_order": "convolution, normalization, GELU",
+            "attention_heads": list(HEADS), "window_px": WINDOW, "window_padding": "both sides, the smaller half first; padded keys masked",
+            "relative_position_bias": True, "pre_normalization_eps": 1e-6, "mlp_ratio": MLP_RATIO,
+            "normalization": {"group": "GroupNorm, at least 8 channels per group", "channel": "GroupNorm, one channel per group", "batch": "BatchNorm"}[norm],
+            "output_widths": list(OUT_WIDTHS), "output_projection": "1 x 1 convolution, normalization, ReLU", "feed_forward_order": "convolution, normalization, GELU",
             "outputs": "four maps at 1, 1/2, 1/4 and 1/8 of the frame side", "initialization_stream": [INIT_STREAM, "seed"],
             "film_sites": "the two pre-normalization layers of every transformer block",
-            # Only where it differs from the package, so the description of HRFormer-T stays the one its fits stored.
-            **({"flow_head_normalization": "per frame and channel (GroupNorm, one channel per group) in place of the package's BatchNorm"}
-               if FLOW_NORM[variant] == "frame" else {})}
+            "flow_head_normalization": "per frame and channel (GroupNorm, one channel per group) in place of the package's BatchNorm"}

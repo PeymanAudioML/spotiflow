@@ -134,7 +134,8 @@ def test_padded_positions_do_not_reach_the_output(monkeypatch):
         h, w = t.shape[1:3]
         noise = torch.randn(out.shape, generator=torch.Generator().manual_seed(3)) * 10.0
         mask = torch.ones(out.shape[1:3], dtype=torch.bool)
-        mask[:h, :w] = False
+        top, left = H.window_padding(h)[0], H.window_padding(w)[0]
+        mask[top:top + h, left:left + w] = False
         return torch.where(mask[None, :, :, None], noise, out)
     monkeypatch.setattr(H, "pad_to_window", noisy)
     with torch.no_grad():
@@ -257,7 +258,7 @@ def test_layer_norm_works_across_the_channels_of_each_position_alone():
     torch.nn.init.normal_(norm.weight, 1.0, 0.2)
     torch.nn.init.normal_(norm.bias, 0.0, 0.2)
     x = torch.randn(2, 6, 5, 7, generator=torch.Generator().manual_seed(5))
-    reference = torch.nn.LayerNorm(6)
+    reference = torch.nn.LayerNorm(6, eps=norm.eps)
     reference.load_state_dict({"weight": norm.weight.data, "bias": norm.bias.data})
     with torch.no_grad():
         y = norm(x)
@@ -398,6 +399,71 @@ def test_fit_letter_w_selects_hrformer_s_and_needs_h():
     assert M.build_model("C1hwf", 0).net._backbone.variant == "small" and M.build_model("C1hf", 0).net._backbone.variant == "tiny"
 
 
+def test_fit_letter_i_selects_normalization_per_channel_and_needs_h():
+    assert M.norm_of("A1f") is None and M.norm_of("C1hf") == "group" and M.norm_of("C1hwf") == "group"
+    assert M.norm_of("C1hwfi") == "channel" and M.norm_of("C1hfi") == "channel" and M.variant_of("C1hwfi") == "small"
+    for bad in ("C1if", "A1fi", "C1wi"):                                   # "i" without "h"
+        with pytest.raises(KeyError):
+            M.build_model(bad, 0)
+    group, channel = M.build_model("C1hw", 0)._backbone, M.build_model("C1hwi", 0)._backbone
+    assert group.norm == "group" and channel.norm == "channel"
+    norms = [m for m in channel.modules() if isinstance(m, torch.nn.GroupNorm)]
+    assert norms and all(m.num_groups == m.num_channels for m in norms)
+    assert all(m.num_channels // m.num_groups >= 8 for m in group.modules() if isinstance(m, torch.nn.GroupNorm))
+    count = lambda m: sum(p.numel() for p in m.parameters())
+    assert count(group) == count(channel) == 7_934_442
+    assert M.state_hash(M.build_model("C1hwf", 0)) == M.state_hash(M.build_model("C1hwfi", 0))      # the same initial values
+    with pytest.raises(ValueError):
+        H.HRFormerBackbone("small", norm="layer")
+    # what "channel" is for: after a feed-forward part every channel has the same mean, so the pre-normalization
+    # over the channels removes it; with groups of 8 or more channels the means differ between channels
+    x = images(1, 64, 64, seed=5)
+    spread = {}
+    for name, bb in (("group", group), ("channel", channel)):
+        seen = {}
+        handle = bb.stage2[0].branches[0][0].mlp.register_forward_hook(lambda m, i, o: seen.update(out=o))
+        with torch.no_grad():
+            bb(x)
+        handle.remove()
+        means = seen["out"].mean(dim=(0, 2, 3))
+        spread[name] = float(means.std() / means.mean().abs())
+    assert spread["channel"] < 0.2 * spread["group"], spread
+
+
+def test_window_padding_is_on_both_sides_as_in_the_reference():
+    assert [H.window_padding(n) for n in (256, 128, 64, 32, 56, 9)] == [(1, 2), (2, 3), (3, 3), (1, 2), (0, 0), (2, 3)]
+    x = torch.arange(2 * 9 * 10 * 3, dtype=torch.float32).reshape(2, 9, 10, 3)
+    t = H.pad_to_window(x)
+    assert tuple(t.shape) == (2, 14, 14, 3) and torch.equal(t[:, 2:11, 2:12], x)
+    assert float(t[:, :2].abs().sum() + t[:, 11:].abs().sum() + t[:, :, :2].abs().sum() + t[:, :, 12:].abs().sum()) == 0.0
+
+
+def test_window_attention_equals_a_plain_calculation_over_the_real_positions():
+    """Each real position attends to the real positions of its own 7 x 7 window, with the bias of their offset."""
+    torch.manual_seed(4)
+    c, heads, h, w = 6, 2, 9, 10
+    attn = H.WindowAttention(c, heads).eval()
+    torch.nn.init.normal_(attn.position_bias, std=0.5)
+    x = torch.randn(1, c, h, w)
+    with torch.no_grad():
+        got = attn(x)[0].permute(1, 2, 0)                                  # (H, W, C)
+        top, left = H.window_padding(h)[0], H.window_padding(w)[0]
+        tokens = x[0].permute(1, 2, 0)
+        q, k, v = attn.qkv(tokens).reshape(h, w, 3, heads, c // heads).unbind(2)
+        want = torch.zeros(h, w, c)
+        for r in range(h):
+            for col in range(w):
+                wr, wc = (r + top) // H.WINDOW, (col + left) // H.WINDOW
+                keys = [(a, b) for a in range(h) for b in range(w) if (a + top) // H.WINDOW == wr and (b + left) // H.WINDOW == wc]
+                out = []
+                for head in range(heads):
+                    scores = torch.stack([(q[r, col, head] * (c // heads) ** -0.5) @ k[a, b, head]
+                                          + attn.position_bias[(r - a + H.WINDOW - 1) * (2 * H.WINDOW - 1) + (col - b + H.WINDOW - 1), head] for a, b in keys])
+                    out.append(scores.softmax(0) @ torch.stack([v[a, b, head] for a, b in keys]))
+                want[r, col] = attn.proj(torch.cat(out))
+    assert torch.allclose(got, want, atol=1e-5), float((got - want).abs().max())
+
+
 def test_small_follows_the_reference_layout(small, plain):
     """``cls/configs/hrt/hrt_small.yaml`` of the reference: branches of 32, 64, 128, 256 channels; 1, 4, 2 modules in
     stages 2 to 4; two blocks per branch; 1, 2, 4, 8 attention heads; 7 px windows; feed-forward ratio 4."""
@@ -470,44 +536,37 @@ def test_small_initial_state_depends_on_the_seed_and_differs_from_tiny():
         other.load_state_dict(a.state_dict())
 
 
-def test_checkpoints_describe_the_variant_of_the_fit():
-    tiny, small_info = T._hrformer_info("C1hfr"), T._hrformer_info("C1hwf")
-    assert tiny == H.info() == H.info("tiny") and tiny["backbone"] == "HRFormer-tiny"
-    assert small_info == H.info("small") and small_info["backbone"] == "HRFormer-small"
+def test_checkpoints_describe_variant_and_normalization_and_refuse_the_earlier_fits():
+    tiny, small_info, channel = T._hrformer_info("C1hfr"), T._hrformer_info("C1hwf"), T._hrformer_info("C1hwfi")
+    assert tiny == H.info("tiny", "group") and tiny["backbone"] == "HRFormer-tiny"
+    assert small_info == H.info("small", "group") and small_info["backbone"] == "HRFormer-small"
     assert small_info["branch_channels"] == [32, 64, 128, 256] and small_info["modules_stage_2_to_4"] == [1, 4, 2]
-    assert tiny != small_info                                             # run_fit refuses to resume one with the other
-    if RUNNING_FIT.exists():                                               # the description the running tiny fit stored
-        import json
-        assert json.loads(RUNNING_FIT.read_text())["backbone"] == json.loads(json.dumps(tiny))
-
-
-def test_tiny_fit_is_built_as_before():
-    """The model of the running fit ``a8hrf/fits/C1hfr_s0`` is rebuilt to the initial state it recorded."""
-    if not (RUNNING_FIT.exists() and MANIFEST.exists()):
-        pytest.skip("the running fit or the study's manifest is not on this machine")
+    assert channel == H.info("small", "channel") and channel["normalization"] != small_info["normalization"]
+    assert len({str(tiny), str(small_info), str(channel)}) == 3            # run_fit refuses to resume one with another
+    for key in ("window_padding", "relative_position_bias", "pre_normalization_eps", "flow_head_normalization"):
+        assert key in tiny
+    assert tiny["pre_normalization_eps"] == H.LayerNorm2d(8).eps == 1e-6
+    # The fits of runs a8hrf (tiny) and a8hrfs (small) were trained with bottom-right padding and BatchNorm in the flow
+    # head; their stored descriptions differ from every description of this code, so a resume is refused.
     import json
-    import pandas as pd
-    recorded = json.loads(RUNNING_FIT.read_text())
-    rows = pd.read_parquet(MANIFEST)
-    rows = rows[(rows["split"] == "train") & rows["eligible"]].sort_values("frame")
-    net = M.build_model("C1hfr", 0)
-    net.fit_normalization(rows["alpha_mrad"].to_numpy())                   # as run_fit does before it records the state
-    assert sum(p.numel() for p in net.parameters()) == recorded["parameters"] == 3_734_951
-    assert M.state_hash(net) == recorded["init_state_sha256"] == "5a4c210b962486cf144d3cad7792b9c47ef86d9fb2b0114f00dd828269c3eaa5"
+    for path, now in ((RUNNING_FIT, tiny), (Path("/mnt/data/spotiflow_runs/a8hrfs/fits/C1hwf_s0/init.json"), small_info)):
+        if path.exists():
+            assert json.loads(path.read_text())["backbone"] != json.loads(json.dumps(now))
 
 
 def test_small_launcher_names_the_fits_and_passes_a_step_one_frame_at_a_time(launcher, tmp_path):
     from bragg_spotiflow import core
-    assert launcher.RUN == "a8hrfs" and launcher.EPOCHS == 15
+    assert launcher.RUN == "a8hrfs2" and launcher.EPOCHS == 15 and set(launcher.NAMES) == {"C1hwf", "C1hwfi", "C1f"}
+    assert M.variant_of("C1hwfi") == "small" and M.norm_of("C1hwfi") == "channel" and M.norm_of("C1hwf") == "group"
     assert M.variant_of("C1hwf") == "small" and M.film_of("C1hwf") == "true" and not M.rotation_of("C1hwf")
     assert M.backbone_of("C1f") == "unet" and M.film_of("C1f") == "true" and not M.rotation_of("C1f")
-    assert launcher.fits_of("C1hwf") == (("C1hwf", 0),) and launcher.fits_of("C1hwf, C1f") == (("C1hwf", 0), ("C1f", 0))
+    assert launcher.fits_of("C1hwf") == (("C1hwf", 0),) and launcher.fits_of("C1hwfi, C1f") == (("C1hwfi", 0), ("C1f", 0))
     for bad in ("", "C1hfr", "C1hwf,C1hwf", "C1hwf,A1f"):
         with pytest.raises(core.StopAndAsk):
             launcher.fits_of(bad)
     frozen = {"batch": 16, "updates_per_epoch": 1683, "precision": "float32"}
     budgets = launcher.budgets_of(frozen, "float32")
-    assert budgets["C1hwf"]["accumulate"] == 16 and budgets["C1f"]["accumulate"] == 1
+    assert budgets["C1hwf"]["accumulate"] == budgets["C1hwfi"]["accumulate"] == 16 and budgets["C1f"]["accumulate"] == 1
     assert budgets["C1hwf"]["epochs"] == 15 and budgets["C1hwf"]["updates_per_fit"] == 15 * 1683 and budgets["C1hwf"]["batch"] == 16
     assert launcher.budgets_of(frozen, "float16")["C1hwf"]["accumulate"] == 8
     assert budgets["C1hwf"]["val_batch"] == budgets["C1f"]["val_batch"] == launcher.VAL_BATCH == 8
@@ -517,15 +576,18 @@ def test_small_launcher_names_the_fits_and_passes_a_step_one_frame_at_a_time(lau
          "valid": torch.ones(16, 1, 1, 1, dtype=torch.bool), "frame": torch.arange(200, 216)}
     parts = T.split_parts(b, budgets["C1hwf"]["accumulate"])
     assert [len(p["img"]) for p in parts] == [1] * 16 and [int(p["frame"]) for p in parts] == list(range(200, 216))
-    # the launcher does not start before the pre-fit check of this run has passed
+    # the launcher does not start a fit before its own pre-fit check has passed with the code revision in use
     cfg = {"machine": {"runs": tmp_path}}
-    assert not launcher.check_passed(cfg)
-    core.write_json(tmp_path / "check.json", {"checks": {"a": True, "b": False}})
-    assert not launcher.check_passed(cfg)
-    core.write_json(tmp_path / "check.json", {"checks": {}})
-    assert not launcher.check_passed(cfg)
-    core.write_json(tmp_path / "check.json", {"checks": {"a": True, "b": True}})
-    assert launcher.check_passed(cfg)
+    assert launcher.check_path(cfg, "C1hwfi") == tmp_path / "check_C1hwfi.json"
+    assert not launcher.check_passed(cfg, "C1hwf")
+    core.write_json(launcher.check_path(cfg, "C1hwf"), {"checks": {"a": True, "b": False}, "commit": core.git_commit()})
+    assert not launcher.check_passed(cfg, "C1hwf")
+    core.write_json(launcher.check_path(cfg, "C1hwf"), {"checks": {}, "commit": core.git_commit()})
+    assert not launcher.check_passed(cfg, "C1hwf")
+    core.write_json(launcher.check_path(cfg, "C1hwf"), {"checks": {"a": True, "b": True}, "commit": "another revision"})
+    assert not launcher.check_passed(cfg, "C1hwf")
+    core.write_json(launcher.check_path(cfg, "C1hwf"), {"checks": {"a": True, "b": True}, "commit": core.git_commit()})
+    assert launcher.check_passed(cfg, "C1hwf") and not launcher.check_passed(cfg, "C1hwfi")
 
 
 def test_validation_passes_the_number_of_frames_of_the_budget(monkeypatch):
@@ -560,25 +622,14 @@ def _with_batchnorm_flow_head(net):
     return old
 
 
-@pytest.fixture(scope="module")
-def migrate():
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("a8hrfs_migrate", Path(__file__).resolve().parents[1] / "launch" / "a8hrfs_migrate.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-def test_small_flow_head_is_normalized_per_frame_and_tiny_keeps_batchnorm(small, plain):
+def test_flow_head_is_normalized_per_frame_and_no_batchnorm_is_left(small, plain):
     norm = torch.nn.modules.batchnorm._BatchNorm
-    assert not any(isinstance(m, norm) for m in small.modules())
-    layers = [m for m in small._flow if isinstance(m, torch.nn.GroupNorm)]
-    assert len(layers) == 2 and all(m.num_groups == m.num_channels == 32 and m.eps == 1e-5 for m in layers)
-    assert sum(isinstance(m, torch.nn.BatchNorm2d) for m in plain._flow) == 2                       # HRFormer-T: as the package builds it
-    assert not any(isinstance(m, norm) for m in plain._backbone.modules())
-    assert "flow_head_normalization" in H.info("small") and "flow_head_normalization" not in H.info("tiny")
-    assert H.FLOW_NORM == {"tiny": "batch", "small": "frame"}
-    assert [k for k in small.state_dict() if k.rsplit(".", 1)[-1] in H.FLOW_STATISTICS] == []
+    for net in (small, plain, M.build_model("C1hwi", 0)):                   # HRFormer-S, HRFormer-T, HRFormer-S per channel
+        assert not any(isinstance(m, norm) for m in net.modules())
+        layers = [m for m in net._flow if isinstance(m, torch.nn.GroupNorm)]
+        assert len(layers) == 2 and all(m.num_groups == m.num_channels == 32 and m.eps == 1e-5 for m in layers)
+        assert not [k for k in net.state_dict() if k.rsplit(".", 1)[-1] in ("running_mean", "running_var", "num_batches_tracked")]
+    assert sum(isinstance(m, torch.nn.BatchNorm2d) for m in M.build_model("C1", 0)._flow) == 2      # the package's flow head, U-Net fits
 
 
 def test_per_frame_flow_head_computes_what_batchnorm_computes_on_one_frame(small):
@@ -615,39 +666,6 @@ def test_per_frame_flow_head_computes_what_batchnorm_computes_on_one_frame(small
         both = new.eval()(torch.cat([images(1, 64, 64, seed=3), images(1, 64, 64, seed=4)]))["flow"]
     # (to rounding: the unit flow of a pass of two differs by about 4e-5 from single passes on the CPU)
     assert torch.allclose(both[0], outs["new"][0][0][0], atol=5e-4) and torch.allclose(both[1], outs["new"][1][0][0], atol=5e-4)
-
-
-def test_dropping_the_flow_head_statistics_gives_what_the_new_model_loads(small):
-    old = _with_batchnorm_flow_head(small)
-    state = old.state_dict()
-    kept = H.drop_flow_head_statistics(state)
-    assert sorted(set(state) - set(kept)) == sorted(f"_flow.{i}.{name}" for i in (1, 4) for name in H.FLOW_STATISTICS)
-    M.build_model("C1hw", 1).load_state_dict(kept)                             # strict
-    with pytest.raises(RuntimeError):
-        M.build_model("C1hw", 1).load_state_dict(state)
-    assert H.drop_flow_head_statistics(kept).keys() == kept.keys()
-    wrapped = M.build_model("C1hwf", 0)                                        # the names under the FiLM wrapper
-    old_wrapped = _with_batchnorm_flow_head(wrapped)
-    assert len(old_wrapped.state_dict()) - len(H.drop_flow_head_statistics(old_wrapped.state_dict())) == 6
-    wrapped.load_state_dict(H.drop_flow_head_statistics(old_wrapped.state_dict()))
-
-
-def test_migrated_checkpoint_has_the_new_description_and_no_statistics(small, migrate):
-    new_info = H.info("small")
-    old_state = _with_batchnorm_flow_head(M.build_model("C1hwf", 0)).state_dict()
-    payload = {"fit": ["C1hwf", 0], "model": old_state, "optimizer": {"x": 1}, "state": {"update": 7, "history": {"train": [], "val": []}},
-               "architecture": {"backbone": migrate.old_description(new_info), "film_site_channels": [32] * 88, "commit": "old"}}
-    assert "flow_head_normalization" not in migrate.old_description(new_info) and migrate.old_description(new_info) != new_info
-    out = migrate.migrate_payload(payload, new_info, "new", {"what": "test"})
-    assert out["architecture"] == {"backbone": new_info, "film_site_channels": [32] * 88, "commit": "new"}
-    assert len(old_state) - len(out["model"]) == 6 and out["optimizer"] is payload["optimizer"]
-    assert out["state"]["migrations"][0]["what"] == "test" and len(out["state"]["migrations"][0]["dropped"]) == 6
-    assert "migrations" not in payload["state"] and len(payload["model"]) == len(old_state)        # the input is left as it was
-    M.build_model("C1hwf", 0).load_state_dict(out["model"])
-    with pytest.raises(ValueError):
-        migrate.migrate_payload(out, new_info, "new", {})                      # already migrated
-    with pytest.raises(ValueError):
-        migrate.migrate_payload(dict(payload, architecture={"backbone": H.info("tiny")}), new_info, "new", {})
 
 
 def test_parts_carry_the_keys_of_a_whole_step():
