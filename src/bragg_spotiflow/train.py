@@ -96,9 +96,12 @@ def predict(cfg: dict, net, frames: np.ndarray, dataset: data.FrameDataset, devi
 
 
 def validate(cfg: dict, net, val_frames, dataset, group_index, n_groups, centres, device, loss_kwargs, beat,
-             unresolved=None) -> dict:
+             unresolved=None, batch: int = 32) -> dict:
+    """Scores and mean losses of ``val_frames``. ``batch`` is the number of frames of one inference pass (32 unless
+    the fit's budget gives ``val_batch``; a backbone that needs more memory per frame takes fewer). The candidates of
+    a frame do not depend on it; the mean loss does slightly, because each pass is a mean over its own pixels."""
     start = time.time()
-    pred, losses = predict(cfg, net, val_frames, dataset, device, beat=beat, with_loss=loss_kwargs)
+    pred, losses = predict(cfg, net, val_frames, dataset, device, batch=batch, beat=beat, with_loss=loss_kwargs)
     scored = metrics.score(pred, val_frames, group_index[val_frames], n_groups, centres,
                            radius=float(cfg["decode"]["match_radius_px"]), unresolved=unresolved)
     out = metrics.point_scores(scored)
@@ -333,7 +336,8 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                 epoch_done = state["update"] // per_epoch
                 if at_epoch_end and (epoch_done % validate_every == 0 or state["update"] == total):
                     result = validate(cfg, net, val_frames, dataset, context["group_index"], context["n_groups"],
-                                      centres, device, loss_kwargs, beat, unresolved=context.get("unresolved"))
+                                      centres, device, loss_kwargs, beat, unresolved=context.get("unresolved"),
+                                      batch=int(budget.get("val_batch", 32)))
                     result |= {"epoch": epoch_done, "update": state["update"]}
                     state["history"]["val"].append(result)
                     if result["irap"] > state["best"]["irap"]:      # ties keep the earlier epoch

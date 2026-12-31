@@ -16,13 +16,16 @@ the validation frames, a kept checkpoint per epoch. No flips, no quarter turns, 
 HRFormer-S needs about 9 GiB for one frame in float32, so the 16 frames of a step are passed one at a time and their
 gradients are summed (train.split_parts): ``A8HRFS_PRECISION=float32`` (default) 16 parts of 1 frame,
 ``A8HRFS_PRECISION=float16`` (mixed precision, not validated) 8 parts of 2 frames. The control uses one part.
+Validation passes 8 frames at a time in both fits (``val_batch`` of the budget; 32 elsewhere in the study), because
+32 frames of HRFormer-S do not fit the GPU. The candidates and the scores do not depend on that number.
 
 The existing fit without rotation, ``a8c15/fits/A1f_s0``, started from the pretrained `general` weights and is not a
 controlled comparison for a backbone that starts from random weights; ``C1f`` is. Run folder ``<runs>/a8hrfs``.
 
-Not to be started before a pre-fit check on the GPU has passed (``<runs>/a8hrfs/check.json``). Two points are open
-(review of 31 December 2026): the memory of a validation pass with 32 frames at once, and training with one frame per
-part (the flow head's BatchNorm layers then see one frame at a time). The launcher stops without that file.
+Not to be started before the pre-fit check has passed (``python launch/a8hrfs_check.py`` on a free GPU, about 35
+minutes; it writes ``<runs>/a8hrfs/check.json``). It measures the two open points of the review of 31 December 2026:
+the memory of a validation pass, and training with one frame per part (the flow head's BatchNorm layers then see one
+frame at a time). The launcher stops without that file.
 """
 import os
 import sys
@@ -39,6 +42,7 @@ RUN = "a8hrfs"
 EPOCHS = 15
 NAMES = {"C1hwf": "A8_hrformer_s_film_s0", "C1f": "A8_unet_scratch_film_s0"}
 PARTS = {"float32": 16, "float16": 8}         # parts of a 16-frame step for the HRFormer-S fit, by precision
+VAL_BATCH = 8                                 # frames of one validation pass, both fits of this run (the study's default is 32)
 
 
 def fits_of(text: str) -> tuple:
@@ -53,7 +57,7 @@ def budgets_of(frozen: dict, precision: str) -> dict:
     """The study's frozen budget with 15 epochs; the HRFormer-S fit passes each step in parts, the control whole."""
     if precision not in PARTS:
         raise core.StopAndAsk(f"A8HRFS_PRECISION must be one of {tuple(PARTS)}, not {precision!r}")
-    base = dict(frozen, epochs=EPOCHS, updates_per_fit=int(frozen["updates_per_epoch"]) * EPOCHS, precision=precision)
+    base = dict(frozen, epochs=EPOCHS, updates_per_fit=int(frozen["updates_per_epoch"]) * EPOCHS, precision=precision, val_batch=VAL_BATCH)
     return {"C1hwf": dict(base, accumulate=PARTS[precision]), "C1f": dict(base, accumulate=1)}
 
 

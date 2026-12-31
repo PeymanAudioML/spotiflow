@@ -510,6 +510,7 @@ def test_small_launcher_names_the_fits_and_passes_a_step_one_frame_at_a_time(lau
     assert budgets["C1hwf"]["accumulate"] == 16 and budgets["C1f"]["accumulate"] == 1
     assert budgets["C1hwf"]["epochs"] == 15 and budgets["C1hwf"]["updates_per_fit"] == 15 * 1683 and budgets["C1hwf"]["batch"] == 16
     assert launcher.budgets_of(frozen, "float16")["C1hwf"]["accumulate"] == 8
+    assert budgets["C1hwf"]["val_batch"] == budgets["C1f"]["val_batch"] == launcher.VAL_BATCH == 8
     with pytest.raises(core.StopAndAsk):
         launcher.budgets_of(frozen, "float64")
     b = {"img": torch.arange(16.0).reshape(16, 1, 1, 1), "heatmaps": [torch.arange(16.0).reshape(16, 1, 1, 1)], "flow": torch.zeros(16, 3, 1, 1),
@@ -525,3 +526,19 @@ def test_small_launcher_names_the_fits_and_passes_a_step_one_frame_at_a_time(lau
     assert not launcher.check_passed(cfg)
     core.write_json(tmp_path / "check.json", {"checks": {"a": True, "b": True}})
     assert launcher.check_passed(cfg)
+
+
+def test_validation_passes_the_number_of_frames_of_the_budget(monkeypatch):
+    """``validate`` hands its ``batch`` to ``predict``; 32, the study's value, unless the budget of the fit says otherwise."""
+    class Seen(Exception):
+        pass
+
+    def fake(cfg, net, frames, dataset, device, *, batch=32, **kw):
+        raise Seen(batch)
+    monkeypatch.setattr(T, "predict", fake)
+    for given, want in (({}, 32), ({"batch": 8}, 8)):
+        with pytest.raises(Seen) as seen:
+            T.validate(None, None, None, None, None, None, None, None, None, None, **given)
+        assert seen.value.args[0] == want
+    import inspect
+    assert 'batch=int(budget.get("val_batch", 32))' in inspect.getsource(T.run_fit)
