@@ -1,8 +1,10 @@
 """Models and the masked Spotiflow objective (plan, sections 1 and 4).
 
-All ten configurations share one architecture: the Spotiflow 2-D U-Net of the four official checkpoints (identical
-configurations, 11,826,115 parameters). A pretrained arm loads a checkpoint with ``Spotiflow.from_pretrained`` (strict
-loading by the package); the random arm builds the same configuration without loading anything.
+The configurations of the first plan share one architecture: the Spotiflow 2-D U-Net of the four official checkpoints
+(identical configurations, 11,826,115 parameters). A pretrained arm loads a checkpoint with
+``Spotiflow.from_pretrained`` (strict loading by the package); the random arm builds the same configuration without
+loading anything. Fits with the letter ``h`` replace the U-Net by an HRFormer backbone (hrformer.py) under the same
+heads.
 
 The loss reproduces ``spotiflow.model.trainer.SpotiflowTrainingWrapper._common_step`` of Spotiflow 0.6.5 with a
 supervision mask. Read from the pinned code: the heatmap outputs are logits, level 0 is the finest, the level-0
@@ -29,7 +31,8 @@ CONFIGS = {"A": "general", "B": "synth_complex", "C": None, "D": "fluo_live", "E
 #   a = training with the 8 flips and quarter turns of the frame (augment.py); combines with the letters above.
 #   r = training with a turn of arbitrary angle about the beam and an optional mirror (rotation.py).
 #   m = training on 128 px crops (medium), s = on 64 px crops (small) of the frame (crop.py).
-#   h = HRFormer-T backbone at full resolution in place of the U-Net (hrformer.py); only with the random arm ("C").
+#   h = HRFormer backbone at full resolution in place of the U-Net (hrformer.py), HRFormer-T unless "w" is given;
+#       only with the random arm ("C").
 #   w = the wider and deeper variant, HRFormer-S, in place of HRFormer-T; only together with "h" ("C1hwf").
 #       ("s" is taken by the 64 px crops, and "b" would read as HRFormer-B, which this code does not have.)
 SUFFIX_LETTERS = "cgfxpkarmshw"
@@ -199,8 +202,8 @@ def spotiflow_loss(out: dict, batch: dict, *, pos_weight: float = 10.0, positive
         ``loss`` and the components ``heatmap_lv0..``, ``flow``, ``dice`` (0 when off), ``base`` (without Dice).
     """
     targets = [y.float() for y in batch["heatmaps"]]
-    # The network returns five heatmaps; like the package (loss levels = config.levels = 4), the loss uses the first
-    # ``len(targets)`` and leaves the coarsest head unsupervised.
+    # The U-Net returns five heatmaps; like the package (loss levels = config.levels = 4), the loss uses the first
+    # ``len(targets)`` and leaves the coarsest head unsupervised. An HRFormer backbone returns four, all supervised.
     logits = [z.float() for z in out["heatmaps"][:len(targets)]]
     masks = level_masks(batch["valid"], len(logits))
     # Level-0 weight of the package: target or raw logit at or above the threshold.

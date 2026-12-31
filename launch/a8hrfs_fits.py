@@ -16,6 +16,9 @@ the validation frames, a kept checkpoint per epoch. No flips, no quarter turns, 
 HRFormer-S needs about 9 GiB for one frame in float32, so the 16 frames of a step are passed one at a time and their
 gradients are summed (train.split_parts): ``A8HRFS_PRECISION=float32`` (default) 16 parts of 1 frame,
 ``A8HRFS_PRECISION=float16`` (mixed precision, not validated) 8 parts of 2 frames. The control uses one part.
+The flow head of HRFormer-S is normalized frame by frame (hrformer.per_frame_flow_head), so it computes the same in
+training and in validation however a step is passed; the package's BatchNorm layers would see one frame at a time in
+training and running averages of the last few frames in validation.
 Validation passes 8 frames at a time in both fits (``val_batch`` of the budget; 32 elsewhere in the study), because
 32 frames of HRFormer-S do not fit the GPU. The candidates and the scores do not depend on that number.
 
@@ -23,9 +26,15 @@ The existing fit without rotation, ``a8c15/fits/A1f_s0``, started from the pretr
 controlled comparison for a backbone that starts from random weights; ``C1f`` is. Run folder ``<runs>/a8hrfs``.
 
 Not to be started before the pre-fit check has passed (``python launch/a8hrfs_check.py`` on a free GPU, about 35
-minutes; it writes ``<runs>/a8hrfs/check.json``). It measures the two open points of the review of 31 December 2026:
-the memory of a validation pass, and training with one frame per part (the flow head's BatchNorm layers then see one
-frame at a time). The launcher stops without that file.
+minutes; it writes ``<runs>/a8hrfs/check.json``). It measures the memory of a validation pass and training with one
+frame per part. The launcher stops without that file, with exit status 3 and the reason as the question of
+``status.json``. Service::
+
+    sudo systemd-run --unit=spotiflow-a8hrfs --uid=ubuntu --gid=ubuntu --working-directory=/mnt/data/spotiflow_bragg_hrfs \
+        -p Restart=on-failure -p RestartSec=60 -p KillSignal=SIGINT -p TimeoutStopSec=120 -p Nice=5 -p LimitNOFILE=65536 \
+        -p SuccessExitStatus=75 -p "RestartPreventExitStatus=75 3" /mnt/data/spotiflow_bragg_hrfs/launch/a8hrfs_service.sh
+
+A fit that was trained before 31 December 2026 has BatchNorm statistics in its checkpoints: launch/a8hrfs_migrate.py.
 """
 import os
 import sys
@@ -80,10 +89,20 @@ def check_passed(cfg: dict) -> bool:
 
 
 def main() -> int:
-    main_cfg, cfg, fits, budgets = configuration()
-    if not check_passed(cfg):
-        raise core.StopAndAsk(f"The pre-fit check of HRFormer-S has not passed ({cfg['machine']['runs'] / 'check.json'}): "
-                              "validation memory and training in one-frame parts are not verified on the GPU.")
+    """0 when all fits are done; core.STOP_EXIT when the run stopped to ask (the service must not restart then: start
+    it with ``-p RestartPreventExitStatus="75 3"``)."""
+    cfg, status = None, None
+    try:
+        main_cfg, cfg, fits, budgets = configuration()
+        if not check_passed(cfg):
+            raise core.StopAndAsk(f"The pre-fit check of HRFormer-S has not passed ({cfg['machine']['runs'] / 'check.json'}). "
+                                  "Run launch/a8hrfs_check.py on a free GPU.")
+        return run(main_cfg, cfg, fits, budgets)
+    except core.StopAndAsk as stop:
+        return core.stop_exit(stop, core.Status(cfg) if cfg is not None else None)
+
+
+def run(main_cfg: dict, cfg: dict, fits: tuple, budgets: dict) -> int:
     with core.run_lock(main_cfg):
         from bragg_spotiflow import data, hrformer, model, train
         context = train.make_context(cfg)
@@ -108,6 +127,8 @@ def main() -> int:
                 core.log(f"{NAMES[config_id]} ({config_id}_s{seed}): finished, final val IR-AP {done['final_val']['irap']:.4f}, best {done['best']['irap']:.4f} at epoch {done['best']['epoch']}")
             status.set(state="complete", stage=None, fit=None, fits_done=f"{len(fits)} of {len(fits)}", update=None, epoch=None, eta_fit=None, eta_run=None)
             return 0
+        except core.StopAndAsk:                      # main() turns it into the question of the status file
+            raise
         except Exception:
             status.set(state="failed", last_error=traceback.format_exc()[-1500:])
             raise

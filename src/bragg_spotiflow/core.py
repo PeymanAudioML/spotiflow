@@ -273,6 +273,22 @@ class StopAndAsk(RuntimeError):
     """A condition of section 5 of the run prompt: the run must stop and wait for Peyman."""
 
 
+STOP_EXIT = 3        # exit status of a launcher that stopped to ask; its service must not restart on it
+
+
+def stop_exit(stop: Exception, status=None) -> int:
+    """Log a :class:`StopAndAsk`, put it as the question into the status file if there is one, return STOP_EXIT.
+
+    A launcher that lets the exception escape ends with status 1, and a service with ``Restart=on-failure`` then
+    starts it again every minute (found 31 December 2026). Start such a service with
+    ``-p RestartPreventExitStatus="75 3"``."""
+    log(f"STOP AND ASK: {stop}")
+    if status is not None:
+        status.set(last_error=str(stop))
+        status.question(str(stop))
+    return STOP_EXIT
+
+
 def log(message: str) -> None:
     print(f"[{utc_now()}] {message}", flush=True)
 

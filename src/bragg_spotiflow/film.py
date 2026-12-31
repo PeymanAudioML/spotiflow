@@ -1,11 +1,13 @@
-"""FiLM conditioning of the Spotiflow U-Net on acquisition geometry (Perez et al. 2018, arXiv:1709.07871).
+"""FiLM conditioning of the Spotiflow model on acquisition geometry (Perez et al. 2018, arXiv:1709.07871).
 
 The Spotiflow model itself is not changed. :class:`FiLMSpotiflow` wraps it and adds
 
 * a metadata encoder, an MLP on the standardized logarithm of the calibrated disk radius ``R = alpha / (lambda dq)``;
-* one linear head per conditioned BatchNorm layer that gives a scale ``gamma`` and a shift ``beta`` per channel;
-* forward hooks that turn the output ``y`` of those BatchNorm layers into ``(1 + gamma) y + beta``, that is FiLM
-  after the normalization and before the activation of the block ``Conv -> BatchNorm -> ReLU``.
+* one linear head per conditioned normalization layer that gives a scale ``gamma`` and a shift ``beta`` per channel;
+* forward hooks that turn the output ``y`` of those layers into ``(1 + gamma) y + beta``. For the U-Net the layers
+  are its BatchNorm layers, so this is FiLM after the normalization and before the activation of the block
+  ``Conv -> BatchNorm -> ReLU``. For an HRFormer backbone they are the two pre-normalization layers
+  (``hrformer.LayerNorm2d``) of every transformer block, before the attention and before the feed-forward part.
 
 The heads start at zero, so ``gamma = beta = 0`` and the wrapped model returns exactly what the unwrapped model
 returns. The Spotiflow weights keep their names under the prefix ``net.``, so a plain checkpoint loads into
@@ -161,7 +163,7 @@ class FiLMSpotiflow(nn.Module):
 
 
 def _film_hook(module, inputs, output):
-    """Forward hook of a conditioned BatchNorm layer: ``(1 + gamma) y + beta`` with the coefficients placed on the layer."""
+    """Forward hook of a conditioned normalization layer: ``(1 + gamma) y + beta`` with the coefficients placed on the layer."""
     if module._film is None:
         raise RuntimeError("FiLM metadata is missing: call set_alpha(alpha_mrad) before the forward pass")
     gamma, beta = module._film

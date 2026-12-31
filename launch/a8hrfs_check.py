@@ -8,15 +8,16 @@ The loss is the study's loss, unchanged. The checks cover what is new against th
 size of the backbone, one frame per part of a step, and 8 instead of 32 frames per validation pass.
 
 1. HRFormer-S at 256 x 256 on the GPU: four heatmaps, fine to coarse, and a unit-length flow; FiLM is the identity at
-   the start; 88 conditioned layers; the sizes of the review (7,934,442 in the backbone, 9,582,477 in all).
+   the start; 88 conditioned layers; the sizes of the review (7,934,442 in the backbone, 9,582,477 in all); no
+   BatchNorm layer anywhere (the flow head is normalized frame by frame, hrformer.per_frame_flow_head).
 2. Validation memory (review point 3): peak memory of an inference pass of 4, 8, 16 and 32 frames; the pass of the
    launcher (8) must fit with room to spare. The outputs of a frame do not depend on how many frames share its pass.
    An existing U-Net model (``a8c15/fits/A1f_s0``, epoch 15) validated 8 frames at a time gives its recorded IR-AP
    and AP; the difference of its mean loss against the recorded value (32 at a time) is recorded.
 3. First training batch (untransformed frames): finite loss at the start; the loss of the 16 frames passed one at a
-   time equals the loss of the whole batch, term by term; each part carries its own frame and radius. Recorded: how
-   much the gradient of 16 one-frame parts changes between fixed BatchNorm layers and BatchNorm layers that see the
-   frame of the part (training mode).
+   time equals the loss of the whole batch, term by term; each part carries its own frame and radius; the gradient
+   of the 16 one-frame parts is the same in training mode and in evaluation mode (with BatchNorm in the flow head it
+   differed by 0.81 of its norm at the start, first run of this check).
 4. The fit itself, with the launcher's budget: 12 updates in one go equal 6, a stop, and a resumed 6 (state hash);
    peak memory and speed of a 16-frame step; backbone, FiLM and budget recorded in init.json and in the checkpoint;
    no rotation recorded. A validation of 64 frames through ``train.validate`` gives the time of a full validation.
@@ -24,9 +25,9 @@ size of the backbone, one frame per part of a step, and 8 instead of 32 frames p
    its predictions equal those of this process.
 6. Training with one frame per part (review point 4): 8 fixed training frames (all three angles), 200 updates at the
    learning rate of the start of a fit, each step passed as 8 parts of 1 frame. The loss falls and the labelled peaks
-   of those frames are recovered at their positions, with the model in evaluation mode, where the BatchNorm layers of
-   the flow head use their running averages and not the frame at hand. The loss of the 8 frames in evaluation mode is
-   compared with the loss in training mode. The numbers of HRFormer-T (4 parts of 2) and of the U-Net from the check
+   of those frames are recovered at their positions, with the model in evaluation mode. The loss of the 8 frames in
+   evaluation mode equals the loss in training mode (with BatchNorm in the flow head: 2.276 against 2.104). The
+   numbers of the first run of this check (BatchNorm), of HRFormer-T (4 parts of 2) and of the U-Net from the check
    of run a8hrf are printed beside them.
 Writes ``<runs>/a8hrfs/check.json``; exit status 1 if a check fails, 75 if the GPU is in use.
 """
@@ -104,6 +105,10 @@ with core.run_lock(main_cfg):
           and float((a["flow"].norm(dim=1) - 1).abs().max()) < 1e-4, f"{n_all:,} parameters, {n_backbone:,} in the backbone")
     check("FiLM is the identity at the start; 88 conditioned layers; the sizes of the review", same == 0.0 and len(film.channels) == 88 and n_all == 9_582_477 and n_backbone == 7_934_442
           and film.net._backbone.variant == "small", f"largest difference {same:.1e}; {film.n_film_parameters:,} FiLM parameters")
+    flow_norms = [type(m).__name__ + (f"({m.num_groups} groups, {m.num_channels} channels)" if isinstance(m, torch.nn.GroupNorm) else "") for m in film.net._flow if not isinstance(m, (torch.nn.Conv2d, torch.nn.ReLU))]
+    out["hrformer_s"]["flow_head_normalization"] = flow_norms
+    check("no BatchNorm layer in the model; the flow head is normalized per frame and channel", not any(isinstance(m, torch.nn.modules.batchnorm._BatchNorm) for m in film.modules())
+          and len(flow_norms) == 2 and all(isinstance(m, torch.nn.GroupNorm) and m.num_groups == m.num_channels for m in film.net._flow if isinstance(m, torch.nn.GroupNorm)), ", ".join(flow_norms))
     del plain, a, c
     release()
 
@@ -184,15 +189,13 @@ with core.run_lock(main_cfg):
         film.eval()
         return g
     release()
-    stats = {k: v.clone() for k, v in film.state_dict().items() if "running" in k or "num_batches" in k}
     fixed = gradient(False)
     live = gradient(True)
-    film.load_state_dict(stats, strict=False)                 # the training-mode pass moved the running statistics
-    out["one_frame_parts_gradient"] = {"relative_difference_training_mode_against_fixed_batchnorm": float((live - fixed).norm() / fixed.norm()),
-                                       "cosine": float((live * fixed).sum() / (live.norm() * fixed.norm())), "gradient_norm_fixed": float(fixed.norm()), "gradient_norm_training_mode": float(live.norm()),
-                                       "note": "at the start of a fit the running averages are 0 and 1, so this is the effect of normalizing the flow head by the frame of the part; recorded, not a pass criterion"}
-    print(f"    gradient of 16 one-frame parts, training mode against fixed BatchNorm: relative difference {out['one_frame_parts_gradient']['relative_difference_training_mode_against_fixed_batchnorm']:.2f}, "
-          f"cosine {out['one_frame_parts_gradient']['cosine']:.3f}", flush=True)
+    mode_difference = float((live - fixed).norm() / fixed.norm())
+    out["one_frame_parts_gradient"] = {"relative_difference_training_mode_against_evaluation_mode": mode_difference, "gradient_norm": float(fixed.norm()),
+                                       "first_run_of_this_check_with_batchnorm_in_the_flow_head": 0.81}
+    check("the gradient of 16 one-frame parts is the same in training mode and in evaluation mode", mode_difference < 1e-4,
+          f"relative difference {mode_difference:.1e} (with BatchNorm in the flow head: 0.81)")
     film.zero_grad(set_to_none=True)
     del film, fixed, live, whole
     release()
@@ -290,13 +293,14 @@ with core.run_lock(main_cfg):
     earlier = main_cfg["machine"]["runs"] / "a8hrf" / "check.json"
     scale = core.read_json(earlier).get("overfit", {}) if earlier.exists() else {}
     beside = "; ".join(f"{label}: {100 * scale[k]['recall_with_as_many_detections_as_peaks']:.0f}%, median error {scale[k]['median_position_error_px']:.2f} px" for k, label in (("C1hf", "HRFormer-T, 4 parts of 2"), ("C1f", "U-Net from scratch")) if k in scale)
+    beside = "HRFormer-S with BatchNorm in the flow head (first run): 46%, median error 0.38 px; " + beside
     out["overfit"] = {FIT: over, "check_of_run_a8hrf": {k: {m: scale[k][m] for m in ("recall_with_as_many_detections_as_peaks", "median_position_error_px", "labelled_peaks")} for k in scale}}
     first_loss, last_loss = list(over["loss_by_update"].values())[0], list(over["loss_by_update"].values())[-1]
     check("one frame per part, 8 training frames: the loss falls", np.isfinite(last_loss) and last_loss < 0.8 * first_loss, f"{first_loss:.3f} at update 25, {last_loss:.3f} at update 200")
     check("one frame per part, 8 training frames: labelled peaks are recovered at their positions in evaluation mode", over["recall_with_as_many_detections_as_peaks"] > 0.3 and over["median_position_error_px"] is not None
           and over["median_position_error_px"] < 0.6, f"HRFormer-S: {100 * over['recall_with_as_many_detections_as_peaks']:.0f}% of {over['labelled_peaks']} peaks, median error {over['median_position_error_px']} px" + (f"; {beside}" if beside else ""))
-    check("one frame per part: the loss in evaluation mode is close to the loss in training mode (at most 1.5 times)", np.isfinite(modes["evaluation"]) and modes["evaluation"] < 1.5 * modes["training"],
-          f"evaluation mode {modes['evaluation']:.3f}, training mode {modes['training']:.3f} on the 8 frames")
+    check("one frame per part: the loss in evaluation mode equals the loss in training mode", np.isfinite(modes["evaluation"]) and abs(modes["evaluation"] - modes["training"]) < 1e-4 * abs(modes["training"]),
+          f"evaluation mode {modes['evaluation']:.5f}, training mode {modes['training']:.5f} on the 8 frames (with BatchNorm in the flow head: 2.276 and 2.104)")
 
 out["checks"], out["commit"], out["time"] = ok, core.git_commit(), core.utc_now()
 core.write_json(runs / "check.json", out)

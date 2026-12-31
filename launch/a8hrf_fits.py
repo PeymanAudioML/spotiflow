@@ -59,7 +59,17 @@ def configuration():
 
 
 def main() -> int:
-    main_cfg, cfg, budgets = configuration()
+    """0 when both fits are done; core.STOP_EXIT when the run stopped to ask (the service must not restart then: start
+    it with ``-p RestartPreventExitStatus="75 3"``)."""
+    cfg = None
+    try:
+        main_cfg, cfg, budgets = configuration()
+        return run(main_cfg, cfg, budgets)
+    except core.StopAndAsk as stop:
+        return core.stop_exit(stop, core.Status(cfg) if cfg is not None else None)
+
+
+def run(main_cfg: dict, cfg: dict, budgets: dict) -> int:
     with core.run_lock(main_cfg):
         from bragg_spotiflow import data, hrformer, rotation, train
         raw_path, _ = rotation.raw_cache_paths(cfg)
@@ -85,6 +95,8 @@ def main() -> int:
                 core.log(f"{NAMES[config_id]} ({config_id}_s{seed}): finished, final val IR-AP {done['final_val']['irap']:.4f}, best {done['best']['irap']:.4f} at epoch {done['best']['epoch']}")
             status.set(state="complete", stage=None, fit=None, fits_done=f"{len(FITS)} of {len(FITS)}", update=None, epoch=None, eta_fit=None, eta_run=None)
             return 0
+        except core.StopAndAsk:                      # main() turns it into the question of the status file
+            raise
         except Exception:
             status.set(state="failed", last_error=traceback.format_exc()[-1500:])
             raise

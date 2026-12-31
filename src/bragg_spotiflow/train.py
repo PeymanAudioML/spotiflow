@@ -98,8 +98,10 @@ def predict(cfg: dict, net, frames: np.ndarray, dataset: data.FrameDataset, devi
 def validate(cfg: dict, net, val_frames, dataset, group_index, n_groups, centres, device, loss_kwargs, beat,
              unresolved=None, batch: int = 32) -> dict:
     """Scores and mean losses of ``val_frames``. ``batch`` is the number of frames of one inference pass (32 unless
-    the fit's budget gives ``val_batch``; a backbone that needs more memory per frame takes fewer). The candidates of
-    a frame do not depend on it; the mean loss does slightly, because each pass is a mean over its own pixels."""
+    the fit's budget gives ``val_batch``; a backbone that needs more memory per frame takes fewer). The scores do
+    not depend on it beyond rounding: for the U-Net of ``a8c15/fits/A1f_s0`` passes of 32, 16, 8 and 4 frames gave
+    IR-AP and AP equal to six decimals and moved one or two of about two million candidates (31 December 2026). The
+    mean loss depends on it slightly (+0.08% at 8), because each pass is a mean over its own pixels."""
     start = time.time()
     pred, losses = predict(cfg, net, val_frames, dataset, device, batch=batch, beat=beat, with_loss=loss_kwargs)
     scored = metrics.score(pred, val_frames, group_index[val_frames], n_groups, centres,
@@ -138,6 +140,8 @@ def part_terms(terms: dict, part: dict, whole: dict) -> dict:
     out = {f"heatmap_lv{lv}": terms[f"heatmap_lv{lv}"] * ratios[lv] for lv in range(levels)}
     out["flow"] = terms["flow"] * ratios[0]
     out["loss"] = sum(out.values())
+    # The same keys as the loss of a whole step, so the records of both kinds of fit read alike (launch/progress.py).
+    out["base"], out["dice"] = out["loss"], out["loss"].new_zeros(())
     return out
 
 
@@ -171,6 +175,24 @@ def load_checkpoint(folder: Path):
         except Exception as error:   # noqa: BLE001 - a torn file falls back to the previous checkpoint
             core.log(f"checkpoint {path.name} does not load ({error!r}); trying the previous one")
     return None
+
+
+def restore_window(state: dict) -> tuple[dict, int, float]:
+    """Sums of the loss terms, number of updates and training seconds since the last record of the history, as saved
+    with the checkpoint; empty for a new fit or a checkpoint written before these were saved."""
+    saved = state.get("window") or {}
+    return dict(saved.get("terms", {})), int(saved.get("n", 0)), float(saved.get("seconds", 0.0))
+
+
+def validations_left(update: int, per_epoch: int, epochs: int, validate_every: int) -> int:
+    """Validations that a fit at ``update`` still has to run: after every ``validate_every``-th epoch and the last."""
+    done = update // per_epoch
+    return sum(1 for e in range(done + 1, epochs + 1) if e % validate_every == 0 or e == epochs)
+
+
+def best_text(best: dict) -> str | None:
+    """``"0.7992 (epoch 3)"`` for the status file; None before the first validation."""
+    return f"{best['irap']:.4f} (epoch {best['epoch']})" if best.get("epoch") else None
 
 
 def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, watchdog=None, context=None,
@@ -230,13 +252,24 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
         if checkpoint["fit"] != [config_id, seed] or checkpoint["budget"] != budget:
             raise core.StopAndAsk(f"{folder} holds a checkpoint of another fit or budget; not overwriting it.")
         if architecture and checkpoint.get("architecture", {}).get("backbone") != architecture["architecture"]["backbone"]:
-            raise core.StopAndAsk(f"{folder} holds a checkpoint of another backbone description than this code builds.")
+            raise core.StopAndAsk(f"{folder} holds a checkpoint of another backbone description than this code builds. "
+                                  "For an HRFormer-S fit trained before 31 December 2026 (BatchNorm in the flow head): "
+                                  "launch/a8hrfs_migrate.py.")
         net.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
         scaler.load_state_dict(checkpoint["scaler"])
         _set_rng_state(checkpoint["rng"])
         state = checkpoint["state"]
-        core.log(f"fit {config_id}_s{seed}: resumed at update {state['update']} / {total}")
+        written_by = checkpoint.get("architecture", {}).get("commit") or (state.get("revisions") or [{}])[-1].get("commit")
+        core.log(f"fit {config_id}_s{seed}: resumed at update {state['update']} / {total}" + (
+            f"; the checkpoint was written by code revision {str(written_by)[:8]}, this is {core.git_commit()[:8]}"
+            if written_by and written_by != core.git_commit() else ""))
+        # A crash between the checkpoint after a validation and its link would leave the epoch without its file.
+        kept = folder / f"epoch_{state['update'] // per_epoch:02d}.pt"
+        source = folder / f"resume_{state['update']:07d}.pt"
+        if (cfg.get("keep_validation_checkpoints") and state["update"] and state["update"] % per_epoch == 0 and source.exists()
+                and not kept.exists() and state["history"]["val"] and state["history"]["val"][-1]["update"] == state["update"]):
+            os.link(source, kept)
     else:
         torch.manual_seed(ORDER_SEED_BASE + seed)
         core.write_json(folder / "init.json", {"fit": [config_id, seed], "init_state_sha256": init_hash,
@@ -251,11 +284,13 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                                                                 if p.requires_grad)})
         core.log(f"fit {config_id}_s{seed}: start, {total} updates ({epochs} epochs x {per_epoch}), "
                  f"precision {budget['precision']}, init {init_hash[:12]}")
+    state.setdefault("revisions", []).append({"update": state["update"], "commit": core.git_commit(), "time": core.utc_now()})
 
-    # Attempts at the same update: three failures stop the run (run prompt, section 3.3).
+    # Attempts at the same update: three failures stop the run (run prompt, section 3.3). A start that was ended on
+    # purpose (the service stopped with SIGINT) is not a failure; a start that ended without a trace counts as one.
     attempts_path = folder / "attempts.json"
     attempts = core.read_json(attempts_path) if attempts_path.exists() else []
-    same = [a for a in attempts if a["start_update"] == state["update"]]
+    same = [a for a in attempts if a["start_update"] == state["update"] and not a.get("stopped")]
     if len(same) >= 3 and stop_after_update is None:
         core.write_json(folder / "failed.json", {"fit": [config_id, seed], "update": state["update"],
                                                  "attempts": same, "time": core.utc_now()})
@@ -265,7 +300,13 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
     attempts.append({"start_update": state["update"], "time": core.utc_now(), "error": None})
     core.write_json(attempts_path, attempts)
 
+    saved = {"update": None}
+
     def checkpoint_now():
+        # The unfinished window of the history goes with the state, so the next record after a resume covers all of
+        # its updates and their time.
+        state["window"] = {"terms": dict(window), "n": window_n, "seconds": window_s}
+        saved["update"] = state["update"]
         save_checkpoint(folder, {"fit": [config_id, seed], "budget": budget, "model": net.state_dict(),
                                  "optimizer": optimizer.state_dict(), "scaler": scaler.state_dict(),
                                  "rng": _rng_state(), "state": state, "time": core.utc_now(), **architecture})
@@ -276,7 +317,7 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
         watchdog.active = True
         beat()
     last_save = time.time()
-    window, window_n, tick, speed = {}, 0, time.time(), None
+    (window, window_n, window_s), tick, speed = restore_window(state), time.time(), None
     try:
         while state["update"] < total:
             epoch, step = divmod(state["update"], per_epoch)
@@ -311,27 +352,32 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                 scaler.update()
                 state["update"] += 1
                 beat()
+                now = time.time()                           # training time is counted update by update; a validation
+                window_s += now - tick                      # and the checkpoint after it are not part of it
+                tick = now
                 for key, value in terms_sum.items():
                     window[key] = window.get(key, 0.0) + value
                 window_n += 1
                 if state["update"] % 200 == 0 or state["update"] == total:
-                    now = time.time()
-                    rate = (now - tick) / window_n
+                    rate = window_s / window_n
                     speed = rate if speed is None else 0.7 * speed + 0.3 * rate
-                    state["train_seconds"] += now - tick
+                    state["train_seconds"] += window_s
                     state["history"]["train"].append({"update": state["update"], "lr": lr, "s_per_update": rate,
                                                       **{k: v / window_n for k, v in window.items()}})
-                    window, window_n, tick = {}, 0, now
+                    window, window_n, window_s = {}, 0, 0.0
                     if status:
                         target = stop_after_update or total      # a fit stopped early on purpose reports that end
                         remaining = (target - state["update"]) * speed
+                        if stop_after_update is None and state["history"]["val"]:      # the validations still to run
+                            remaining += (validations_left(state["update"], per_epoch, epochs, validate_every)
+                                          * float(state["history"]["val"][-1]["seconds"]))
                         fits_left = fit_position[1] - fit_position[0]
                         status.set(fit=f"{config_id}_s{seed}", fit_index=f"{fit_position[0]} of {fit_position[1]}",
                                    update=f"{state['update']} / {target}",
                                    epoch=f"{state['update'] / per_epoch:.2f} / {target / per_epoch:g}",
                                    s_per_update=round(speed, 4), eta_fit=_eta(remaining),
                                    eta_run=_eta(remaining + fits_left * target * speed),
-                                   best_val_irap=state["best"]["irap"] if state["best"]["epoch"] else None)
+                                   best_val_irap=best_text(state["best"]))
                 at_epoch_end = state["update"] % per_epoch == 0
                 epoch_done = state["update"] // per_epoch
                 if at_epoch_end and (epoch_done % validate_every == 0 or state["update"] == total):
@@ -350,14 +396,13 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                              f"{state['best']['epoch']}), {result['seconds']:.0f} s")
                     if status:
                         status.set(last_val_irap=f"{result['irap']:.4f} (epoch {epoch_done})",
-                                   best_val_irap=f"{state['best']['irap']:.4f} (epoch {state['best']['epoch']})")
-                    tick = time.time()
+                                   best_val_irap=best_text(state["best"]))
                     checkpoint_now()
                     if cfg.get("keep_validation_checkpoints"):      # a hard link per validated epoch (A8 study)
                         kept = folder / f"epoch_{epoch_done:02d}.pt"
                         if not kept.exists():
                             os.link(folder / f"resume_{state['update']:07d}.pt", kept)
-                    last_save = time.time()
+                    last_save = tick = time.time()
                 elif time.time() - last_save > 60.0 * float(t["checkpoint_minutes"]):
                     checkpoint_now()
                     last_save = time.time()
@@ -365,6 +410,10 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                     checkpoint_now()
                     return {"stopped_at": state["update"], "state_sha256": model_mod.state_hash(net)}
     except core.StopAndAsk:
+        raise
+    except KeyboardInterrupt:                               # the service was stopped on purpose (KillSignal=SIGINT)
+        attempts[-1]["stopped"] = True
+        core.write_json(attempts_path, attempts)
         raise
     except Exception:
         attempts[-1]["error"] = traceback.format_exc()[-2000:]
@@ -374,7 +423,8 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
         if watchdog:
             watchdog.active = False
 
-    checkpoint_now()
+    if saved["update"] != state["update"]:                  # the checkpoint after the last validation is the final one
+        checkpoint_now()
     done = {"fit": [config_id, seed], "updates": state["update"], "epochs": epochs, "budget": budget,
             "best": state["best"], "final_val": state["history"]["val"][-1], "init_state_sha256": state["init_hash"],
             "final_state_sha256": model_mod.state_hash(net), "best_checkpoint_sha256": core.sha256_file(

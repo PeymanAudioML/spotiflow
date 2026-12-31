@@ -542,3 +542,171 @@ def test_validation_passes_the_number_of_frames_of_the_budget(monkeypatch):
         assert seen.value.args[0] == want
     import inspect
     assert 'batch=int(budget.get("val_batch", 32))' in inspect.getsource(T.run_fit)
+
+
+# ---------------------------------------------------------------------------------------------- corrections of 31 December 2026
+def _with_batchnorm_flow_head(net):
+    """A copy of a model whose flow head has the package's BatchNorm layers again (same weights and biases)."""
+    import copy
+    old = copy.deepcopy(net)
+    flow = (old.net if hasattr(old, "net") else old)._flow
+    for name, layer in list(flow.named_children()):
+        if isinstance(layer, torch.nn.GroupNorm):
+            bn = torch.nn.BatchNorm2d(layer.num_channels, eps=layer.eps)
+            with torch.no_grad():
+                bn.weight.copy_(layer.weight)
+                bn.bias.copy_(layer.bias)
+            setattr(flow, name, bn)
+    return old
+
+
+@pytest.fixture(scope="module")
+def migrate():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("a8hrfs_migrate", Path(__file__).resolve().parents[1] / "launch" / "a8hrfs_migrate.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_small_flow_head_is_normalized_per_frame_and_tiny_keeps_batchnorm(small, plain):
+    norm = torch.nn.modules.batchnorm._BatchNorm
+    assert not any(isinstance(m, norm) for m in small.modules())
+    layers = [m for m in small._flow if isinstance(m, torch.nn.GroupNorm)]
+    assert len(layers) == 2 and all(m.num_groups == m.num_channels == 32 and m.eps == 1e-5 for m in layers)
+    assert sum(isinstance(m, torch.nn.BatchNorm2d) for m in plain._flow) == 2                       # HRFormer-T: as the package builds it
+    assert not any(isinstance(m, norm) for m in plain._backbone.modules())
+    assert "flow_head_normalization" in H.info("small") and "flow_head_normalization" not in H.info("tiny")
+    assert H.FLOW_NORM == {"tiny": "batch", "small": "frame"}
+    assert [k for k in small.state_dict() if k.rsplit(".", 1)[-1] in H.FLOW_STATISTICS] == []
+
+
+def test_per_frame_flow_head_computes_what_batchnorm_computes_on_one_frame(small):
+    """Training mode of the earlier model (BatchNorm, one frame per pass) = the new model, in training and in evaluation."""
+    import copy
+    new = copy.deepcopy(small)
+    g = torch.Generator().manual_seed(11)
+    for m in new._flow:
+        if isinstance(m, torch.nn.GroupNorm):                                  # not the values of the start (1 and 0)
+            with torch.no_grad():
+                m.weight.copy_(torch.rand(m.num_channels, generator=g) + 0.5)
+                m.bias.copy_(torch.randn(m.num_channels, generator=g) * 0.3)
+    old = _with_batchnorm_flow_head(new).train()
+    assert [n for n, _ in old.named_parameters()] == [n for n, _ in new.named_parameters()]
+    outs = {}
+    for name, net in (("old", old), ("new", new.train()), ("new_eval", copy.deepcopy(new).eval())):
+        grads = []
+        for seed in (3, 4):
+            x = images(1, 64, 64, seed=seed)
+            net.zero_grad()
+            o = net(x)
+            (o["flow"][:, 0].mean() + sum(z.pow(2).mean() for z in o["heatmaps"])).backward()
+            grads.append((o["flow"].detach().clone(), o["heatmaps"][0].detach().clone(), torch.cat([p.grad.flatten() for p in net.parameters()])))
+        outs[name] = grads
+    for a, b in zip(outs["old"], outs["new"]):
+        assert torch.allclose(a[0], b[0], atol=1e-5) and torch.allclose(a[1], b[1], atol=1e-5)
+        assert float((a[2] - b[2]).norm() / a[2].norm()) < 1e-4
+    for a, b in zip(outs["new"], outs["new_eval"]):
+        assert torch.equal(a[0], b[0]) and torch.equal(a[1], b[1]) and torch.equal(a[2], b[2])
+    # in evaluation mode the earlier model used running statistics instead: another function
+    with torch.no_grad():
+        assert not torch.allclose(old.eval()(images(1, 64, 64, seed=3))["flow"], outs["old"][0][0], atol=1e-3)
+        # and a frame does not depend on its neighbours in the pass
+        both = new.eval()(torch.cat([images(1, 64, 64, seed=3), images(1, 64, 64, seed=4)]))["flow"]
+    # (to rounding: the unit flow of a pass of two differs by about 4e-5 from single passes on the CPU)
+    assert torch.allclose(both[0], outs["new"][0][0][0], atol=5e-4) and torch.allclose(both[1], outs["new"][1][0][0], atol=5e-4)
+
+
+def test_dropping_the_flow_head_statistics_gives_what_the_new_model_loads(small):
+    old = _with_batchnorm_flow_head(small)
+    state = old.state_dict()
+    kept = H.drop_flow_head_statistics(state)
+    assert sorted(set(state) - set(kept)) == sorted(f"_flow.{i}.{name}" for i in (1, 4) for name in H.FLOW_STATISTICS)
+    M.build_model("C1hw", 1).load_state_dict(kept)                             # strict
+    with pytest.raises(RuntimeError):
+        M.build_model("C1hw", 1).load_state_dict(state)
+    assert H.drop_flow_head_statistics(kept).keys() == kept.keys()
+    wrapped = M.build_model("C1hwf", 0)                                        # the names under the FiLM wrapper
+    old_wrapped = _with_batchnorm_flow_head(wrapped)
+    assert len(old_wrapped.state_dict()) - len(H.drop_flow_head_statistics(old_wrapped.state_dict())) == 6
+    wrapped.load_state_dict(H.drop_flow_head_statistics(old_wrapped.state_dict()))
+
+
+def test_migrated_checkpoint_has_the_new_description_and_no_statistics(small, migrate):
+    new_info = H.info("small")
+    old_state = _with_batchnorm_flow_head(M.build_model("C1hwf", 0)).state_dict()
+    payload = {"fit": ["C1hwf", 0], "model": old_state, "optimizer": {"x": 1}, "state": {"update": 7, "history": {"train": [], "val": []}},
+               "architecture": {"backbone": migrate.old_description(new_info), "film_site_channels": [32] * 88, "commit": "old"}}
+    assert "flow_head_normalization" not in migrate.old_description(new_info) and migrate.old_description(new_info) != new_info
+    out = migrate.migrate_payload(payload, new_info, "new", {"what": "test"})
+    assert out["architecture"] == {"backbone": new_info, "film_site_channels": [32] * 88, "commit": "new"}
+    assert len(old_state) - len(out["model"]) == 6 and out["optimizer"] is payload["optimizer"]
+    assert out["state"]["migrations"][0]["what"] == "test" and len(out["state"]["migrations"][0]["dropped"]) == 6
+    assert "migrations" not in payload["state"] and len(payload["model"]) == len(old_state)        # the input is left as it was
+    M.build_model("C1hwf", 0).load_state_dict(out["model"])
+    with pytest.raises(ValueError):
+        migrate.migrate_payload(out, new_info, "new", {})                      # already migrated
+    with pytest.raises(ValueError):
+        migrate.migrate_payload(dict(payload, architecture={"backbone": H.info("tiny")}), new_info, "new", {})
+
+
+def test_parts_carry_the_keys_of_a_whole_step():
+    g = torch.Generator().manual_seed(2)
+    n, size = 4, 16
+    batch = {"img": torch.zeros(n, 1, size, size), "heatmaps": [(torch.rand(n, 1, size >> lv, size >> lv, generator=g) > 0.9).float() for lv in range(4)],
+             "flow": F.normalize(torch.randn(n, 3, size, size, generator=g), dim=1), "valid": torch.rand(n, 1, size, size, generator=g) > 0.3, "frame": torch.arange(n)}
+    out = {"heatmaps": [torch.randn(n, 1, size >> lv, size >> lv, generator=g) for lv in range(4)], "flow": F.normalize(torch.randn(n, 3, size, size, generator=g), dim=1)}
+    whole = M.spotiflow_loss(out, batch, pos_weight=10.0, positive_threshold=0.01)
+    summed = {}
+    for i, part in enumerate(T.split_parts(batch, n)):
+        terms = T.part_terms(M.spotiflow_loss({"heatmaps": [z[i::n] for z in out["heatmaps"]], "flow": out["flow"][i::n]}, part, pos_weight=10.0, positive_threshold=0.01), part, batch)
+        assert set(terms) == set(whole)
+        for key, value in terms.items():
+            summed[key] = summed.get(key, 0.0) + float(value)
+    assert summed["dice"] == 0.0 and abs(summed["base"] - summed["loss"]) < 1e-7
+    for key in whole:
+        assert abs(summed[key] - float(whole[key])) < 1e-5 * max(abs(float(whole[key])), 1e-3), key
+
+
+def test_history_window_validations_left_and_best_text():
+    assert T.restore_window({}) == ({}, 0, 0.0) and T.restore_window({"window": None}) == ({}, 0, 0.0)
+    saved = {"window": {"terms": {"loss": 12.5, "flow": 4.0}, "n": 5, "seconds": 61.5}}
+    terms, n, seconds = T.restore_window(saved)
+    assert (terms, n, seconds) == ({"loss": 12.5, "flow": 4.0}, 5, 61.5)
+    terms["loss"] = 0.0
+    assert saved["window"]["terms"]["loss"] == 12.5                            # a copy
+    assert T.validations_left(0, 1683, 15, 1) == 15 and T.validations_left(5049, 1683, 15, 1) == 12
+    assert T.validations_left(5050, 1683, 15, 1) == 12 and T.validations_left(15 * 1683, 1683, 15, 1) == 0
+    assert T.validations_left(0, 10, 5, 2) == 3                                # after epochs 2 and 4, and after the last
+    assert T.best_text({"irap": -1.0, "epoch": None}) is None and T.best_text({"irap": 0.79922, "epoch": 3}) == "0.7992 (epoch 3)"
+
+
+def test_launchers_return_the_stop_status(launcher, monkeypatch, capsys):
+    """A stop that waits for an answer ends the launcher with status 3; an escaping exception would end it with 1 and a
+    service with Restart=on-failure would start it again every minute."""
+    import importlib.util
+    from bragg_spotiflow import core
+    assert core.STOP_EXIT == 3
+
+    def refuse():
+        raise core.StopAndAsk("the labels are missing")
+    monkeypatch.setattr(launcher, "configuration", refuse)
+    assert launcher.main() == 3
+    assert "STOP AND ASK: the labels are missing" in capsys.readouterr().out
+    spec = importlib.util.spec_from_file_location("a8hrf_fits", Path(__file__).resolve().parents[1] / "launch" / "a8hrf_fits.py")
+    tiny = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tiny)
+    monkeypatch.setattr(tiny, "configuration", refuse)
+    assert tiny.main() == 3
+
+    class Status:
+        def __init__(self):
+            self.fields, self.asked = {}, None
+
+        def set(self, **fields):
+            self.fields.update(fields)
+
+        def question(self, text):
+            self.asked = text
+    status = Status()
+    assert core.stop_exit(core.StopAndAsk("why"), status) == 3 and status.asked == "why" and status.fields == {"last_error": "why"}
