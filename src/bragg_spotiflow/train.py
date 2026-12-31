@@ -221,7 +221,7 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
     # its FiLM sites and the code revision. ``build_model(*checkpoint["fit"])`` rebuilds the model for strict loading.
     architecture = {}
     if model_mod.backbone_of(config_id) == "hrformer":
-        architecture = {"architecture": {"backbone": _hrformer_info(), "film_site_channels": list(getattr(net, "channels", [])), "commit": core.git_commit()}}
+        architecture = {"architecture": {"backbone": _hrformer_info(config_id), "film_site_channels": list(getattr(net, "channels", [])), "commit": core.git_commit()}}
     checkpoint = load_checkpoint(folder)
     if checkpoint is not None:
         if checkpoint["fit"] != [config_id, seed] or checkpoint["budget"] != budget:
@@ -242,7 +242,7 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
                                                **({"augmentation": augment_mod.info()} if aug else {}),
                                                **({"rotation": rotation_mod.info()} if rot else {}),
                                                **({"crop": crop_mod.info(crop)} if crop else {}),
-                                               **({"backbone": _hrformer_info()} if model_mod.backbone_of(config_id) == "hrformer" else {}),
+                                               **({"backbone": _hrformer_info(config_id)} if model_mod.backbone_of(config_id) == "hrformer" else {}),
                                                "parameters": sum(p.numel() for p in net.parameters()),
                                                "trainable": sum(p.numel() for p in net.parameters()
                                                                 if p.requires_grad)})
@@ -385,9 +385,11 @@ def run_fit(cfg: dict, config_id: str, seed: int, budget: dict, *, status=None, 
 ORDER_SEED_BASE = 2_000_003
 
 
-def _hrformer_info() -> dict:
+def _hrformer_info(config_id: str) -> dict:
+    """The description of the fit's own backbone (HRFormer-T or HRFormer-S), as stored in ``init.json`` and in every
+    checkpoint. For HRFormer-T it is the description the fits of run a8hrf stored, so their checkpoints still resume."""
     from . import hrformer
-    return hrformer.info()
+    return hrformer.info(model_mod.variant_of(config_id))
 
 
 def _eta(seconds: float) -> str:

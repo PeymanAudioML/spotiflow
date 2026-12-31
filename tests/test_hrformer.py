@@ -363,3 +363,165 @@ def test_parts_add_up_to_the_loss_and_the_gradient_of_the_whole_step():
         assert torch.allclose(got, want, atol=1e-7, rtol=1e-4)
     naive = sum(float(M.spotiflow_loss({"heatmaps": [z[i::8] for z in logits], "flow": F.normalize(flow, dim=1)[i::8]}, p, **kw)["loss"]) * len(p["img"]) / n for i, p in enumerate(parts))
     assert abs(naive - float(whole["loss"])) > 1e-3 * float(whole["loss"])           # the frame-weighted mean of part means is not the same
+
+
+# ---------------------------------------------------------------------------------------------- HRFormer-S (31 December 2026)
+RUNNING_FIT = Path("/mnt/data/spotiflow_runs/a8hrf/fits/C1hfr_s0/init.json")
+MANIFEST = Path("/mnt/data/spotiflow_runs/split/manifest.parquet")
+
+
+@pytest.fixture(scope="module")
+def small():
+    return M.build_model("C1hw", 0).eval()
+
+
+@pytest.fixture(scope="module")
+def launcher():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("a8hrfs_fits", Path(__file__).resolve().parents[1] / "launch" / "a8hrfs_fits.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_fit_letter_w_selects_hrformer_s_and_needs_h():
+    assert M.variant_of("A1f") is None and M.variant_of("C1f") is None
+    assert M.variant_of("C1h") == "tiny" and M.variant_of("C1hf") == "tiny" and M.variant_of("C1hfr") == "tiny"
+    assert M.variant_of("C1hw") == "small" and M.variant_of("C1hwf") == "small" and M.variant_of("C1hwfr") == "small"
+    assert M.backbone_of("C1hwf") == "hrformer" and M.film_of("C1hwf") == "true"
+    assert not M.rotation_of("C1hwf") and not M.augment_of("C1hwf") and M.crop_of("C1hwf") is None      # no rotation, no flips, whole frames
+    assert M.rotation_of("C1hwfr")
+    for bad in ("C1wf", "C1w", "A1wf", "A1hwf", "D1hw"):                   # "w" without "h"; HRFormer with pretrained weights
+        with pytest.raises(KeyError):
+            M.build_model(bad, 0)
+    assert type(M.build_model("C1hwf", 0).net._backbone).__name__ == "HRFormerBackbone"
+    assert M.build_model("C1hwf", 0).net._backbone.variant == "small" and M.build_model("C1hf", 0).net._backbone.variant == "tiny"
+
+
+def test_small_follows_the_reference_layout(small, plain):
+    """``cls/configs/hrt/hrt_small.yaml`` of the reference: branches of 32, 64, 128, 256 channels; 1, 4, 2 modules in
+    stages 2 to 4; two blocks per branch; 1, 2, 4, 8 attention heads; 7 px windows; feed-forward ratio 4."""
+    bb = small._backbone
+    assert [len(stage) for stage in (bb.stage2, bb.stage3, bb.stage4)] == [1, 4, 2]
+    assert [[block.norm1.num_features for block in branch][0] for branch in bb.stage4[0].branches] == [32, 64, 128, 256]
+    assert all(len(branch) == H.BLOCKS == 2 for stage in (bb.stage2, bb.stage3, bb.stage4) for module in stage for branch in module.branches)
+    assert [branch[0].attn.heads for branch in bb.stage4[0].branches] == [1, 2, 4, 8]
+    assert [branch[0].mlp[0].out_channels for branch in bb.stage4[0].branches] == [4 * c for c in (32, 64, 128, 256)]
+    blocks = [m for m in bb.modules() if isinstance(m, H.TransformerBlock)]
+    assert len(blocks) == 2 * (1 * 2 + 4 * 3 + 2 * 4) == 44
+    assert len(bb.film_layers()) == 88
+    assert sum(p.numel() for p in bb.parameters()) == 7_934_442
+    assert not any(isinstance(m, torch.nn.BatchNorm2d) for m in bb.modules())
+    # the heads are the ones of the tiny model: same input widths, same sizes
+    assert bb.out_channels_list == plain._backbone.out_channels_list == list(H.OUT_WIDTHS)
+    count = lambda m: sum(p.numel() for p in m.parameters())
+    assert count(small._post) == count(plain._post) == 609_280 and count(small._flow) == count(plain._flow) == 19_427
+
+
+@pytest.mark.parametrize("b,h,w", [(1, 64, 64), (2, 64, 88)])
+def test_small_gives_four_maps_and_a_unit_flow(small, b, h, w):
+    x = images(b, h, w)
+    with torch.no_grad():
+        out = small(x)
+    assert [tuple(z.shape) for z in out["heatmaps"]] == [(b, 1, h >> lv, w >> lv) for lv in range(4)]
+    assert tuple(out["flow"].shape) == (b, 3, h, w)
+    assert torch.allclose(out["flow"].norm(dim=1), torch.ones(b, h, w), atol=1e-5)
+    assert all(torch.isfinite(z).all() for z in out["heatmaps"])
+
+
+def test_small_film_sites_and_identity_at_the_start(small):
+    net = M.build_model("C1hwf", 0).eval()
+    net.fit_normalization(ANGLES * 10)
+    assert len(net.channels) == 88 and sorted(set(net.channels)) == [32, 64, 128, 256]
+    assert net.n_film_parameters == 1_019_328 and sum(p.numel() for p in net.parameters()) == 9_582_477
+    x = images(2, 64, 64)
+    net.set_alpha([1.0, 4.0])
+    with torch.no_grad():
+        a, c = small(x), net(x)
+    assert all(torch.equal(p, q) for p, q in zip(list(a["heatmaps"]) + [a["flow"]], list(c["heatmaps"]) + [c["flow"]]))
+    with pytest.raises(Exception):                                         # the metadata is used for one pass only
+        net(x)
+
+
+def test_small_every_parameter_receives_a_finite_gradient():
+    net = M.build_model("C1hwf", 0).train()
+    net.fit_normalization(ANGLES * 10)
+    x = images(1, 64, 64)                                                  # one frame: the part size of the HRFormer-S fit
+    opt = torch.optim.SGD(net.parameters(), lr=1e-2)
+    for step in range(2):                                                  # the encoder gets a gradient once the heads moved
+        net.set_alpha([4.0])                                               # not 2 mrad: its standardized log radius is 0 here, which gives the first weight no gradient
+        out = net(x)
+        loss = sum(F.binary_cross_entropy_with_logits(z, torch.zeros_like(z)) for z in out["heatmaps"]) + out["flow"].abs().mean()
+        opt.zero_grad()
+        loss.backward()
+        missing = [name for name, p in net.named_parameters() if p.grad is None or not torch.isfinite(p.grad).all()]
+        assert not missing, missing[:5]
+        opt.step()
+    dead = [name for name, p in net.named_parameters() if float(p.grad.abs().sum()) == 0.0]
+    assert not dead, dead[:5]
+
+
+def test_small_initial_state_depends_on_the_seed_and_differs_from_tiny():
+    a, b, c = M.build_model("C1hwf", 0), M.build_model("C1hwf", 0), M.build_model("C1hwf", 1)
+    assert M.state_hash(a) == M.state_hash(b) != M.state_hash(c)
+    assert M.state_hash(a) != M.state_hash(M.build_model("C1hf", 0))
+    other = M.build_model("C1hf", 0)
+    with pytest.raises(RuntimeError):                                      # a tiny model does not load a small state
+        other.load_state_dict(a.state_dict())
+
+
+def test_checkpoints_describe_the_variant_of_the_fit():
+    tiny, small_info = T._hrformer_info("C1hfr"), T._hrformer_info("C1hwf")
+    assert tiny == H.info() == H.info("tiny") and tiny["backbone"] == "HRFormer-tiny"
+    assert small_info == H.info("small") and small_info["backbone"] == "HRFormer-small"
+    assert small_info["branch_channels"] == [32, 64, 128, 256] and small_info["modules_stage_2_to_4"] == [1, 4, 2]
+    assert tiny != small_info                                             # run_fit refuses to resume one with the other
+    if RUNNING_FIT.exists():                                               # the description the running tiny fit stored
+        import json
+        assert json.loads(RUNNING_FIT.read_text())["backbone"] == json.loads(json.dumps(tiny))
+
+
+def test_tiny_fit_is_built_as_before():
+    """The model of the running fit ``a8hrf/fits/C1hfr_s0`` is rebuilt to the initial state it recorded."""
+    if not (RUNNING_FIT.exists() and MANIFEST.exists()):
+        pytest.skip("the running fit or the study's manifest is not on this machine")
+    import json
+    import pandas as pd
+    recorded = json.loads(RUNNING_FIT.read_text())
+    rows = pd.read_parquet(MANIFEST)
+    rows = rows[(rows["split"] == "train") & rows["eligible"]].sort_values("frame")
+    net = M.build_model("C1hfr", 0)
+    net.fit_normalization(rows["alpha_mrad"].to_numpy())                   # as run_fit does before it records the state
+    assert sum(p.numel() for p in net.parameters()) == recorded["parameters"] == 3_734_951
+    assert M.state_hash(net) == recorded["init_state_sha256"] == "5a4c210b962486cf144d3cad7792b9c47ef86d9fb2b0114f00dd828269c3eaa5"
+
+
+def test_small_launcher_names_the_fits_and_passes_a_step_one_frame_at_a_time(launcher, tmp_path):
+    from bragg_spotiflow import core
+    assert launcher.RUN == "a8hrfs" and launcher.EPOCHS == 15
+    assert M.variant_of("C1hwf") == "small" and M.film_of("C1hwf") == "true" and not M.rotation_of("C1hwf")
+    assert M.backbone_of("C1f") == "unet" and M.film_of("C1f") == "true" and not M.rotation_of("C1f")
+    assert launcher.fits_of("C1hwf") == (("C1hwf", 0),) and launcher.fits_of("C1hwf, C1f") == (("C1hwf", 0), ("C1f", 0))
+    for bad in ("", "C1hfr", "C1hwf,C1hwf", "C1hwf,A1f"):
+        with pytest.raises(core.StopAndAsk):
+            launcher.fits_of(bad)
+    frozen = {"batch": 16, "updates_per_epoch": 1683, "precision": "float32"}
+    budgets = launcher.budgets_of(frozen, "float32")
+    assert budgets["C1hwf"]["accumulate"] == 16 and budgets["C1f"]["accumulate"] == 1
+    assert budgets["C1hwf"]["epochs"] == 15 and budgets["C1hwf"]["updates_per_fit"] == 15 * 1683 and budgets["C1hwf"]["batch"] == 16
+    assert launcher.budgets_of(frozen, "float16")["C1hwf"]["accumulate"] == 8
+    with pytest.raises(core.StopAndAsk):
+        launcher.budgets_of(frozen, "float64")
+    b = {"img": torch.arange(16.0).reshape(16, 1, 1, 1), "heatmaps": [torch.arange(16.0).reshape(16, 1, 1, 1)], "flow": torch.zeros(16, 3, 1, 1),
+         "valid": torch.ones(16, 1, 1, 1, dtype=torch.bool), "frame": torch.arange(200, 216)}
+    parts = T.split_parts(b, budgets["C1hwf"]["accumulate"])
+    assert [len(p["img"]) for p in parts] == [1] * 16 and [int(p["frame"]) for p in parts] == list(range(200, 216))
+    # the launcher does not start before the pre-fit check of this run has passed
+    cfg = {"machine": {"runs": tmp_path}}
+    assert not launcher.check_passed(cfg)
+    core.write_json(tmp_path / "check.json", {"checks": {"a": True, "b": False}})
+    assert not launcher.check_passed(cfg)
+    core.write_json(tmp_path / "check.json", {"checks": {}})
+    assert not launcher.check_passed(cfg)
+    core.write_json(tmp_path / "check.json", {"checks": {"a": True, "b": True}})
+    assert launcher.check_passed(cfg)
